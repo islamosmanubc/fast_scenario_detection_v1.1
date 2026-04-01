@@ -1,4 +1,4 @@
-# Fast Scenario Detection Monorepo
+# Fast Scenario Detection
 
 Bootstrap repository for Tesla driving video + embedded SEI scenario detection and retrieval.
 
