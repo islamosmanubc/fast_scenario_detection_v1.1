@@ -1,0 +1,51 @@
+[project]
+name = "fast-scenario-worker"
+version = "0.1.0"
+description = "Celery worker for scenario processing pipeline"
+requires-python = ">=3.10"
+dependencies = [
+  "celery[redis]>=5.4.0",
+  "opencv-python-headless>=4.11.0.86",
+  "protobuf>=6.31.1",
+  "ml-core",
+  "numpy>=1.26.4",
+  "psycopg[binary]>=3.2.9",
+  "pydantic>=2.7.0",
+  "shared-vision",
+  "shared-db",
+  "shared-config",
+  "shared-schemas",
+  "torch>=2.7.0",
+  "torchvision>=0.22.0",
+  "ultralytics>=8.3.0"
+]
+
+[dependency-groups]
+dev = [
+  "pytest>=8.3.5",
+  "ruff>=0.9.10"
+]
+
+[project.scripts]
+worker-health = "worker_app.cli:main"
+
+[tool.uv]
+default-groups = ["dev"]
+
+[tool.uv.sources]
+ml-core = { path = "../../packages/ml-core/python", editable = true }
+shared-vision = { path = "../../packages/vision/python", editable = true }
+shared-db = { path = "../../packages/db/python", editable = true }
+shared-config = { path = "../../packages/config/python", editable = true }
+shared-schemas = { path = "../../packages/schemas/python", editable = true }
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["worker_app"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+addopts = "-q"

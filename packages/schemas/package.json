@@ -1,0 +1,16 @@
+{
+  "name": "@fast-scenario/schemas",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "scripts": {
+    "lint": "echo 'schemas lint placeholder'",
+    "typecheck": "tsc --noEmit",
+    "test": "echo 'schemas test placeholder'"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.2"
+  }
+}

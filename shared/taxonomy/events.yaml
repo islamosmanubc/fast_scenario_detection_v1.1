@@ -1,0 +1,33 @@
+taxonomy:
+  easy:
+    - harsh_brake
+    - harsh_accel
+    - harsh_turn
+    - aggressive_driving
+  moderate:
+    - following_distance
+    - tailgating
+    - near_collision
+    - near_pedestrian_collision
+    - fcw_warning
+    - collision_warning
+    - lane_departure
+    - object_in_lane
+    - vru_at_risk
+  hard:
+    - ran_red_light
+    - rolling_stop
+    - did_not_yield
+    - late_response
+    - unsafe_u_turn
+    - unsafe_unprotected_turn
+    - unsafe_reversing
+    - unsafe_roadside_parking
+    - crash
+    - speeding
+    - severe_speeding
+
+defaults:
+  validation_status: experimental
+  policy_tier: deterministic_local
+  gemini_required: false

@@ -1,0 +1,31 @@
+# Node
+node_modules/
+.pnpm-store/
+.pnp.*
+
+# Python
+__pycache__/
+.pytest_cache/
+.venv/
+*.pyc
+
+# Build artifacts
+.next/
+dist/
+coverage/
+*.log
+*.tsbuildinfo
+yolo26n.pt
+
+# Local runtime data
+data/
+apps/api/data/
+apps/worker/data/
+
+# Environment
+.env
+.env.local
+
+# OS
+.DS_Store
+Thumbs.db

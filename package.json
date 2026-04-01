@@ -1,0 +1,18 @@
+{
+  "name": "fast-scenario-detection",
+  "private": true,
+  "version": "0.1.0",
+  "packageManager": "pnpm@10.32.1",
+  "scripts": {
+    "up": "powershell -ExecutionPolicy Bypass -File ./scripts/dev/up.ps1",
+    "down": "powershell -ExecutionPolicy Bypass -File ./scripts/dev/down.ps1",
+    "logs": "powershell -ExecutionPolicy Bypass -File ./scripts/dev/logs.ps1",
+    "api": "powershell -ExecutionPolicy Bypass -File ./scripts/dev/api.ps1",
+    "worker": "powershell -ExecutionPolicy Bypass -File ./scripts/dev/worker.ps1",
+    "web": "powershell -ExecutionPolicy Bypass -File ./scripts/dev/web.ps1",
+    "dev": "powershell -ExecutionPolicy Bypass -File ./scripts/dev/dev.ps1",
+    "lint": "corepack pnpm -r lint",
+    "typecheck": "corepack pnpm -r typecheck",
+    "test": "corepack pnpm -r test"
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "name": "@fast-scenario/config",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "scripts": {
+    "lint": "echo 'config lint placeholder'",
+    "typecheck": "tsc --noEmit",
+    "test": "echo 'config test placeholder'"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.13",
+    "typescript": "^5.8.2"
+  }
+}
