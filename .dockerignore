@@ -1,0 +1,14 @@
+.env
+.git
+.github
+.ruff_cache
+node_modules
+**/node_modules
+apps/web/.next
+data
+logs
+**/.next
+**/.pytest_cache
+**/.ruff_cache
+**/.venv
+**/__pycache__

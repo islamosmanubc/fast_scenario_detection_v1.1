@@ -14,10 +14,36 @@ class Base(DeclarativeBase):
     pass
 
 
+class ProcessingSession(Base):
+    __tablename__ = "processing_sessions"
+
+    session_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    source_type: Mapped[str] = mapped_column(String(32), nullable=False, default="video_folder")
+    display_name: Mapped[str] = mapped_column(String(512), nullable=False)
+    total_items: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    metadata_json: Mapped[dict[str, object]] = mapped_column(JSON, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utc_now,
+        onupdate=utc_now,
+        nullable=False,
+    )
+
+    videos: Mapped[list["Video"]] = relationship(back_populates="session")
+    jobs: Mapped[list["Job"]] = relationship(back_populates="session")
+
+
 class Video(Base):
     __tablename__ = "videos"
 
     video_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    session_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey("processing_sessions.session_id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     source_filename: Mapped[str] = mapped_column(String(512), nullable=False)
     storage_path: Mapped[str] = mapped_column(String(1024), nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="uploaded")
@@ -35,7 +61,8 @@ class Video(Base):
         nullable=False,
     )
 
-    jobs: Mapped[list[Job]] = relationship(back_populates="video", cascade="all, delete-orphan")
+    session: Mapped[ProcessingSession | None] = relationship(back_populates="videos")
+    jobs: Mapped[list["Job"]] = relationship(back_populates="video", cascade="all, delete-orphan")
     events: Mapped[list[Event]] = relationship(back_populates="video", cascade="all, delete-orphan")
     sei_frames: Mapped[list[SeiFrame]] = relationship(
         back_populates="video",
@@ -45,12 +72,23 @@ class Video(Base):
         back_populates="video",
         cascade="all, delete-orphan",
     )
+    embedding: Mapped["VideoEmbedding | None"] = relationship(
+        back_populates="video",
+        cascade="all, delete-orphan",
+        uselist=False,
+    )
 
 
 class Job(Base):
     __tablename__ = "jobs"
 
     job_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    session_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey("processing_sessions.session_id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     video_id: Mapped[str] = mapped_column(
         String(36),
         ForeignKey("videos.video_id", ondelete="CASCADE"),
@@ -68,6 +106,7 @@ class Job(Base):
         nullable=False,
     )
 
+    session: Mapped[ProcessingSession | None] = relationship(back_populates="jobs")
     video: Mapped[Video] = relationship(back_populates="jobs")
 
 
@@ -153,3 +192,29 @@ class ObjectDetection(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
 
     video: Mapped[Video] = relationship(back_populates="object_detections")
+
+
+class VideoEmbedding(Base):
+    __tablename__ = "video_embeddings"
+
+    video_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("videos.video_id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    embedding_version: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    vector_json: Mapped[list[float]] = mapped_column(JSON, nullable=False, default=list)
+    normalized_vector_json: Mapped[list[float]] = mapped_column(JSON, nullable=False, default=list)
+    dominant_event_types: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    projection_x: Mapped[float | None] = mapped_column(Float, nullable=True)
+    projection_y: Mapped[float | None] = mapped_column(Float, nullable=True)
+    metadata_json: Mapped[dict[str, object]] = mapped_column(JSON, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utc_now,
+        onupdate=utc_now,
+        nullable=False,
+    )
+
+    video: Mapped[Video] = relationship(back_populates="embedding")

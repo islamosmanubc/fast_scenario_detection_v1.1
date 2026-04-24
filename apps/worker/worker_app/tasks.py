@@ -6,6 +6,7 @@ import sys
 import time
 import traceback
 from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
@@ -28,7 +29,20 @@ from worker_app.db import get_session_factory, init_database
 from worker_app.object_detection import run_video_object_detection
 from worker_app.speed_limits import enrich_frames_with_speed_limits
 
-from shared_db.models import Event, Job, ObjectDetection, SeiFrame, Video
+from shared_db.models import Event, Job, ObjectDetection, ProcessingSession, SeiFrame, Video
+from shared_retrieval import index_review_export
+from shared_schemas import (
+    EventRecord,
+    MajorEventSummary,
+    ObjectDetectionBox,
+    ObjectDetectionFrame,
+    ReviewExportData,
+    SEIFrame as SEIFrameSchema,
+    TimelineEvent,
+    VideoObjectDetections,
+    VideoRecord,
+    VideoTimeline,
+)
 from shared_vision import VideoDetectionBatch
 
 
@@ -69,11 +83,222 @@ def _resolve_input_video_path(storage_path: str) -> Path:
     return candidates[0]
 
 
-def _artifact_paths(video_id: str) -> tuple[Path, Path, Path]:
+def _artifact_paths(video_id: str) -> tuple[Path, Path, Path, Path, Path]:
     settings = get_settings()
     base = Path(settings.PROCESSING_ARTIFACTS_DIR) / video_id
     base.mkdir(parents=True, exist_ok=True)
-    return base / "sei_frames.csv", base / "events.json", base / "object_detections.json"
+    return (
+        base / "sei_frames.csv",
+        base / "events.json",
+        base / "object_detections.json",
+        base / "review_export.json",
+        base / "first_frame.jpg",
+    )
+
+
+_EVENT_DIFFICULTY_RANKS: dict[str, int] = {
+    "near_pedestrian_collision": 5,
+    "near_collision": 5,
+    "collision_warning": 5,
+    "fcw_warning": 5,
+    "vru_at_risk": 5,
+    "tailgating": 4,
+    "object_in_lane": 4,
+    "following_distance": 4,
+    "severe_speeding": 3,
+    "lane_departure": 3,
+    "signaled_lane_departure": 3,
+    "speeding": 2,
+    "aggressive_driving": 2,
+    "harsh_brake": 1,
+    "harsh_accel": 1,
+    "harsh_turn": 1,
+}
+_SEVERITY_RANKS: dict[str, int] = {"critical": 4, "high": 3, "medium": 2, "low": 1}
+
+
+def _touch_session(session_id: str | None) -> None:
+    if not session_id:
+        return
+
+    _, session_factory = get_session_factory()
+    with session_factory() as session:
+        processing_session = session.scalar(select(ProcessingSession).where(ProcessingSession.session_id == session_id))
+        if processing_session is None:
+            return
+        processing_session.updated_at = datetime.now(timezone.utc)
+        session.commit()
+
+
+def _extract_first_frame_thumbnail(video_path: Path, output_path: Path) -> bool:
+    import cv2
+
+    capture = cv2.VideoCapture(str(video_path))
+    if not capture.isOpened():
+        return False
+
+    try:
+        ok, frame = capture.read()
+        if not ok or frame is None:
+            return False
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        return bool(cv2.imwrite(str(output_path), frame))
+    finally:
+        capture.release()
+
+
+def _build_major_event_summaries(events: list[Event]) -> list[dict[str, object]]:
+    sorted_events = sorted(
+        events,
+        key=lambda event: (
+            -_EVENT_DIFFICULTY_RANKS.get(event.event_type, 0),
+            -_SEVERITY_RANKS.get(event.severity, 0),
+            -event.confidence,
+            event.start_time_sec,
+        ),
+    )
+    summaries: list[dict[str, object]] = []
+    for event in sorted_events[:5]:
+        summaries.append(
+            MajorEventSummary(
+                event_id=event.event_id,
+                event_type=event.event_type,
+                severity=event.severity,  # type: ignore[arg-type]
+                confidence=event.confidence,
+                difficulty_rank=_EVENT_DIFFICULTY_RANKS.get(event.event_type, 0),
+                start_time_sec=event.start_time_sec,
+                end_time_sec=event.end_time_sec,
+                summary=event.summary,
+            ).model_dump(mode="json")
+        )
+    return summaries
+
+
+def _build_review_export(
+    *,
+    video_id: str,
+    session_id: str | None,
+    source_filename: str,
+    duration_sec: float,
+    fps: float,
+    has_embedded_sei: bool,
+    all_tags: list[str],
+    metadata_json: dict[str, object],
+    created_at: datetime,
+    event_records: list[Event],
+    sei_records: list[SeiFrame],
+    object_detections: VideoDetectionBatch,
+    major_events: list[dict[str, object]],
+) -> ReviewExportData:
+    timeline_frame_count = int(metadata_json.get("source_video_frame_count", object_detections.frame_count))
+    return ReviewExportData(
+        exported_at=datetime.now(timezone.utc),
+        video=VideoRecord(
+            video_id=video_id,
+            session_id=session_id,
+            source_filename=source_filename,
+            storage_path=None,
+            duration_sec=duration_sec,
+            fps=fps,
+            status="completed",
+            created_at=created_at,
+            has_embedded_sei=has_embedded_sei,
+            has_video_asset=True,
+            has_thumbnail_asset="first_frame_thumbnail_filename" in metadata_json,
+            has_review_export=True,
+            all_tags=all_tags,
+            metadata=metadata_json,
+        ),
+        timeline=VideoTimeline(
+            video_id=video_id,
+            fps=fps,
+            frame_count=timeline_frame_count,
+            duration_sec=duration_sec,
+            events=[
+                TimelineEvent(
+                    event_id=event.event_id,
+                    event_type=event.event_type,
+                    start_frame=event.start_frame,
+                    end_frame=event.end_frame,
+                    start_time_sec=event.start_time_sec,
+                    end_time_sec=event.end_time_sec,
+                    confidence=event.confidence,
+                    severity=event.severity,  # type: ignore[arg-type]
+                    summary=event.summary,
+                )
+                for event in event_records
+            ],
+        ),
+        events=[
+            EventRecord(
+                event_id=event.event_id,
+                video_id=video_id,
+                event_type=event.event_type,
+                start_frame=event.start_frame,
+                end_frame=event.end_frame,
+                start_time_sec=event.start_time_sec,
+                end_time_sec=event.end_time_sec,
+                confidence=event.confidence,
+                severity=event.severity,  # type: ignore[arg-type]
+                tags=list(event.tags or []),
+                summary=event.summary,
+                numeric_evidence={k: v for k, v in (event.numeric_evidence or {}).items()},
+            )
+            for event in event_records
+        ],
+        sei_frames=[
+            SEIFrameSchema(
+                frame_seq_no=frame.frame_seq_no,
+                timestamp_sec=frame.timestamp_sec,
+                vehicle_speed_mps=frame.vehicle_speed_mps,
+                steering_wheel_angle=frame.steering_wheel_angle,
+                linear_acceleration_mps2_x=frame.linear_acceleration_mps2_x,
+                linear_acceleration_mps2_y=frame.linear_acceleration_mps2_y,
+                linear_acceleration_mps2_z=frame.linear_acceleration_mps2_z,
+                brake_applied=frame.brake_applied,
+                accelerator_pedal_position=frame.accelerator_pedal_position,
+                blinker_on_left=frame.blinker_on_left,
+                blinker_on_right=frame.blinker_on_right,
+                gear_state=frame.gear_state,
+                heading_deg=frame.heading_deg,
+                autopilot_state=frame.autopilot_state,
+                latitude_deg=frame.latitude_deg,
+                longitude_deg=frame.longitude_deg,
+                speed_limit_mps=frame.speed_limit_mps,
+            )
+            for frame in sei_records
+        ],
+        object_detections=VideoObjectDetections(
+            video_id=video_id,
+            source_fps=object_detections.source_fps,
+            sampled_fps=object_detections.sampled_fps,
+            sample_interval_frames=object_detections.sample_interval_frames,
+            input_width=object_detections.input_width,
+            input_height=object_detections.input_height,
+            confidence_threshold=object_detections.confidence_threshold,
+            model_name=object_detections.model_name,
+            inference_dtype=object_detections.inference_dtype,  # type: ignore[arg-type]
+            frames=[
+                ObjectDetectionFrame(
+                    frame_seq_no=frame.frame_seq_no,
+                    timestamp_sec=frame.timestamp_sec,
+                    detections=[
+                        ObjectDetectionBox(
+                            class_name=detection.class_name,
+                            confidence=detection.confidence,
+                            x1=detection.x1,
+                            y1=detection.y1,
+                            x2=detection.x2,
+                            y2=detection.y2,
+                        )
+                        for detection in frame.detections
+                    ],
+                )
+                for frame in object_detections.frames
+            ],
+        ),
+        major_events=[MajorEventSummary.model_validate(event) for event in major_events],
+    )
 
 
 def _write_artifacts(
@@ -81,8 +306,9 @@ def _write_artifacts(
     frames: list[SeiFrame],
     events: list[Event],
     object_detections: VideoDetectionBatch,
+    review_export: ReviewExportData,
 ) -> None:
-    sei_csv_path, events_json_path, object_detections_path = _artifact_paths(video_id)
+    sei_csv_path, events_json_path, object_detections_path, review_export_path, _ = _artifact_paths(video_id)
 
     with sei_csv_path.open("w", newline="", encoding="utf-8") as csv_file:
         writer = csv.DictWriter(
@@ -184,6 +410,9 @@ def _write_artifacts(
     with object_detections_path.open("w", encoding="utf-8") as detections_file:
         json.dump(object_detection_payload, detections_file, indent=2)
 
+    with review_export_path.open("w", encoding="utf-8") as review_export_file:
+        json.dump(review_export.model_dump(mode="json"), review_export_file, indent=2)
+
 
 def _clamp_progress_pct(value: float) -> float:
     if value < 0.0:
@@ -206,6 +435,7 @@ def _update_job_progress(
         job = session.scalar(select(Job).where(Job.job_id == job_id))
         if job is None:
             return
+        session_id = job.session_id
         if status is not None:
             job.status = status
         if message is not None:
@@ -217,13 +447,16 @@ def _update_job_progress(
             if video is not None:
                 video.status = video_status
         session.commit()
+    _touch_session(session_id)
 
 
 def _mark_job_failed(job_id: str, reason: str) -> None:
     _, session_factory = get_session_factory()
     with session_factory() as session:
         job = session.scalar(select(Job).where(Job.job_id == job_id))
+        session_id: str | None = None
         if job is not None:
+            session_id = job.session_id
             job.status = "failed"
             job.message = reason[:4000]
             job.progress_pct = 100.0
@@ -235,6 +468,7 @@ def _mark_job_failed(job_id: str, reason: str) -> None:
                     "failure_reason": reason[:4000],
                 }
         session.commit()
+    _touch_session(session_id)
 
 
 @celery_app.task(name="worker.health")
@@ -259,6 +493,11 @@ def process_video(job_id: str, video_id: str, storage_path: str, source_filename
         if not input_path.exists():
             raise FileNotFoundError(f"Uploaded video not found at {input_path}")
         resolved_storage_path = str(input_path)
+        _, _, _, _, thumbnail_path = _artifact_paths(video_id)
+        try:
+            thumbnail_created = _extract_first_frame_thumbnail(input_path, thumbnail_path)
+        except Exception:  # noqa: BLE001
+            thumbnail_created = False
 
         with session_factory() as session:
             video = session.scalar(select(Video).where(Video.video_id == video_id))
@@ -449,6 +688,7 @@ def process_video(job_id: str, video_id: str, storage_path: str, source_filename
         detect_scenarios_sec = time.perf_counter() - detect_start
 
         persist_start = time.perf_counter()
+        review_export: ReviewExportData | None = None
         with session_factory() as session:
             video = session.scalar(select(Video).where(Video.video_id == video_id))
             job = session.scalar(select(Job).where(Job.job_id == job_id))
@@ -499,7 +739,9 @@ def process_video(job_id: str, video_id: str, storage_path: str, source_filename
             }
             object_detection_count = len(object_detection_records)
             event_type_counts = Counter(event.event_type for event in event_records)
-            video.metadata_json = {
+            major_events = _build_major_event_summaries(event_records)
+            metadata_json = {
+                **(video.metadata_json or {}),
                 "sei_frame_count": len(sei_records),
                 "easy_event_count": sum(
                     event_type_counts[event_type]
@@ -531,7 +773,13 @@ def process_video(job_id: str, video_id: str, storage_path: str, source_filename
                 "object_detection_runtime_sec": object_detection_runtime,
                 "map_speed_limits_enabled": settings.ENABLE_MAP_SPEED_LIMITS,
                 "processing_step_durations_sec": processing_step_durations_sec,
+                "major_events": major_events,
+                "review_export_filename": "review_export.json",
+                "has_video_asset": True,
             }
+            if thumbnail_created:
+                metadata_json["first_frame_thumbnail_filename"] = "first_frame.jpg"
+            video.metadata_json = metadata_json
 
             job.status = "completed"
             job.progress_pct = 100.0
@@ -549,14 +797,40 @@ def process_video(job_id: str, video_id: str, storage_path: str, source_filename
                 f"total={processing_step_durations_sec['total_processing']}."
             )
 
+            review_export = _build_review_export(
+                video_id=video_id,
+                session_id=video.session_id,
+                source_filename=source_filename,
+                duration_sec=video.duration_sec,
+                fps=video.fps,
+                has_embedded_sei=video.has_embedded_sei,
+                all_tags=list(video.all_tags or []),
+                metadata_json=metadata_json,
+                created_at=video.created_at,
+                event_records=event_records,
+                sei_records=sei_records,
+                object_detections=object_detection_batch,
+                major_events=major_events,
+            )
+
             session.commit()
+
+        if review_export is None:
+            raise ValueError("Review export payload was not created")
 
         _write_artifacts(
             video_id=video_id,
             frames=sei_records,
             events=event_records,
             object_detections=object_detection_batch,
+            review_export=review_export,
         )
+        with session_factory() as session:
+            indexed_video = session.scalar(select(Video).where(Video.video_id == video_id))
+            if indexed_video is not None:
+                index_review_export(session, video=indexed_video, review_export=review_export)
+                session.commit()
+        _touch_session(review_export.video.session_id)
 
         return {
             "status": "completed",

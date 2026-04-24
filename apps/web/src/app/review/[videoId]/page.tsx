@@ -1,18 +1,28 @@
 "use client";
+/* eslint-disable @next/next/no-img-element */
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useParams } from "next/navigation";
+import { useParams, useRouter } from "next/navigation";
 
 import { PageShell } from "@/components/page-shell";
 import {
+  fetchSimilarVideos,
   fetchVideo,
   fetchVideoEvents,
   fetchVideoObjectDetections,
   fetchVideoSeiFrames,
   fetchVideoTimeline,
   videoAssetUrl,
+  videoThumbnailUrl,
 } from "@/lib/api-client";
-import type { EventRecord, SEIFrame, VideoObjectDetections, VideoRecord, VideoTimeline } from "@fast-scenario/schemas";
+import type {
+  EventRecord,
+  SEIFrame,
+  SimilarVideoMatch,
+  VideoObjectDetections,
+  VideoRecord,
+  VideoTimeline,
+} from "@fast-scenario/schemas";
 
 const EVENT_COLORS: Record<string, string> = {
   harsh_brake: "bg-red-500",
@@ -32,6 +42,22 @@ const EVENT_COLORS: Record<string, string> = {
   object_in_lane: "bg-emerald-700",
   vru_at_risk: "bg-teal-700",
 };
+
+function eventBadgeTone(eventType: string): string {
+  const tones: Record<string, string> = {
+    lane_departure: "bg-amber-100 text-amber-900",
+    speeding: "bg-rose-100 text-rose-900",
+    following_distance: "bg-sky-100 text-sky-900",
+    tailgating: "bg-orange-100 text-orange-900",
+    collision_warning: "bg-red-100 text-red-900",
+    fcw_warning: "bg-fuchsia-100 text-fuchsia-900",
+    harsh_turn: "bg-emerald-100 text-emerald-900",
+    aggressive_driving: "bg-violet-100 text-violet-900",
+    severe_speeding: "bg-pink-100 text-pink-900",
+    near_collision: "bg-red-100 text-red-900",
+  };
+  return tones[eventType] ?? "bg-slate-100 text-slate-800";
+}
 
 const FOLLOWING_VEHICLE_CLASSES = new Set(["bus", "car", "motorcycle", "truck"]);
 const EGO_LANE_HORIZON_Y_RATIO = 0.5;
@@ -156,12 +182,17 @@ function buildLaneRoiPoints(inputWidth: number, inputHeight: number, steeringWhe
 
 export default function ReviewPage() {
   const params = useParams<{ videoId: string }>();
+  const router = useRouter();
   const videoId = params.videoId;
   const [video, setVideo] = useState<VideoRecord | null>(null);
   const [timeline, setTimeline] = useState<VideoTimeline | null>(null);
   const [events, setEvents] = useState<EventRecord[]>([]);
   const [seiFrames, setSeiFrames] = useState<SEIFrame[]>([]);
   const [objectDetections, setObjectDetections] = useState<VideoObjectDetections | null>(null);
+  const [similarVideos, setSimilarVideos] = useState<SimilarVideoMatch[]>([]);
+  const [similarVideosLoading, setSimilarVideosLoading] = useState(false);
+  const [similarVideosError, setSimilarVideosError] = useState<string | null>(null);
+  const [hasFetchedSimilarVideos, setHasFetchedSimilarVideos] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [currentTimeSec, setCurrentTimeSec] = useState(0);
   const [videoDurationSec, setVideoDurationSec] = useState(0);
@@ -356,13 +387,28 @@ export default function ReviewPage() {
   };
 
   const seekToFrame = (frame: number) => {
-    if (!videoRef.current) {
-      return;
-    }
     const targetFrame = Math.max(0, frame);
     const targetTime = targetFrame / Math.max(timelineFps, 1);
-    videoRef.current.currentTime = targetTime;
+    if (videoRef.current) {
+      videoRef.current.currentTime = targetTime;
+    }
     setCurrentTimeSec(targetTime);
+  };
+
+  const loadSimilarVideos = async () => {
+    try {
+      setSimilarVideosLoading(true);
+      setSimilarVideosError(null);
+      const matches = await fetchSimilarVideos(videoId, 8);
+      setSimilarVideos(matches);
+      setHasFetchedSimilarVideos(true);
+    } catch (loadError) {
+      setSimilarVideos([]);
+      setSimilarVideosError((loadError as Error).message);
+      setHasFetchedSimilarVideos(true);
+    } finally {
+      setSimilarVideosLoading(false);
+    }
   };
 
   return (
@@ -372,18 +418,27 @@ export default function ReviewPage() {
 
       <div className="mt-4 rounded border border-slate-200 bg-white p-4">
         <div className="relative">
-          <video
-            ref={videoRef}
-            className="block w-full rounded border border-slate-200"
-            controls
-            preload="metadata"
-            src={videoAssetUrl(videoId)}
-            onLoadedMetadata={syncDuration}
-            onDurationChange={syncDuration}
-            onTimeUpdate={syncCurrentTime}
-            onSeeked={syncCurrentTime}
-            data-testid="review-video"
-          />
+          {video?.has_video_asset === false ? (
+            <div
+              className="flex aspect-video items-center justify-center rounded border border-dashed border-slate-300 bg-slate-50 text-center text-sm text-slate-600"
+              data-testid="review-video-placeholder"
+            >
+              Imported review JSON preview. The original video asset is not available in this workspace.
+            </div>
+          ) : (
+            <video
+              ref={videoRef}
+              className="block w-full rounded border border-slate-200"
+              controls
+              preload="metadata"
+              src={videoAssetUrl(videoId)}
+              onLoadedMetadata={syncDuration}
+              onDurationChange={syncDuration}
+              onTimeUpdate={syncCurrentTime}
+              onSeeked={syncCurrentTime}
+              data-testid="review-video"
+            />
+          )}
           <div className="pointer-events-none absolute inset-0 overflow-hidden rounded">
             {objectDetections && egoLaneRoiPoints ? (
               <svg
@@ -438,8 +493,15 @@ export default function ReviewPage() {
             })}
           </div>
         </div>
-        <button className="mt-3 rounded border border-slate-300 px-3 py-1 text-sm" type="button">
-          Retrieve Similar Videos (Milestone 5)
+        <button
+          className="mt-3 rounded border border-slate-300 px-3 py-1 text-sm transition hover:border-slate-400 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60"
+          type="button"
+          onClick={() => {
+            void loadSimilarVideos();
+          }}
+          disabled={similarVideosLoading}
+        >
+          {similarVideosLoading ? "Retrieving Similar Videos..." : "Retrieve Similar Videos"}
         </button>
         <p className="mt-2 text-xs text-slate-600">
           YOLO26 overlay: model {objectDetections?.model_name ?? "N/A"} | dtype {objectDetections?.inference_dtype ?? "N/A"} |
@@ -447,6 +509,63 @@ export default function ReviewPage() {
           {objectDetections ? objectDetections.sampled_fps.toFixed(2) : "N/A"} | current sampled frame{" "}
           {currentDetectionFrame?.frame_seq_no ?? "N/A"} | displayed detections: {currentDetectionCount}
         </p>
+      </div>
+
+      <div className="mt-4 rounded border border-slate-200 bg-white p-4">
+        <h2 className="text-sm font-semibold text-slate-900">Similar Videos</h2>
+        {!hasFetchedSimilarVideos && !similarVideosLoading ? (
+          <p className="mt-2 text-sm text-slate-600">
+            Use the retrieve button above to find the closest processed videos in the embedding index.
+          </p>
+        ) : null}
+        {similarVideosLoading ? <p className="mt-2 text-sm text-slate-600">Searching the retrieval index...</p> : null}
+        {similarVideosError ? <p className="mt-2 text-sm text-red-600">{similarVideosError}</p> : null}
+        {hasFetchedSimilarVideos && !similarVideosLoading && !similarVideosError && similarVideos.length === 0 ? (
+          <p className="mt-2 text-sm text-slate-600">No similar processed videos were found for this review.</p>
+        ) : null}
+        {similarVideos.length > 0 ? (
+          <div className="mt-3 grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+            {similarVideos.map((match) => (
+              <button
+                key={match.video_id}
+                type="button"
+                onClick={() => router.push(`/review/${match.video_id}`)}
+                className="rounded border border-slate-200 bg-slate-50 p-3 text-left transition hover:border-slate-400 hover:bg-white focus:outline-none focus:ring-2 focus:ring-slate-400"
+              >
+                {match.has_thumbnail_asset ? (
+                  <img
+                    alt={match.source_filename}
+                    className="h-36 w-full rounded border border-slate-200 object-cover"
+                    src={videoThumbnailUrl(match.video_id)}
+                  />
+                ) : (
+                  <div className="flex h-36 w-full items-center justify-center rounded border border-slate-200 bg-slate-100 text-sm text-slate-600">
+                    No thumbnail
+                  </div>
+                )}
+                <p className="mt-3 truncate text-sm font-semibold text-slate-900">{match.source_filename}</p>
+                <p className="mt-1 text-xs text-slate-600">Similarity: {match.similarity.toFixed(2)}</p>
+                <div className="mt-2 flex flex-wrap gap-2">
+                  {match.major_events.slice(0, 3).map((event) => (
+                    <span
+                      key={event.event_id}
+                      className={`rounded-full px-2 py-1 text-[11px] font-medium ${eventBadgeTone(event.event_type)}`}
+                    >
+                      {event.event_type}
+                    </span>
+                  ))}
+                </div>
+                <ul className="mt-3 space-y-1 text-xs text-slate-600">
+                  {match.major_events.slice(0, 2).map((event) => (
+                    <li key={`${match.video_id}-${event.event_id}`} className="line-clamp-2">
+                      {event.summary}
+                    </li>
+                  ))}
+                </ul>
+              </button>
+            ))}
+          </div>
+        ) : null}
       </div>
 
       <div className="mt-4 rounded border border-slate-200 bg-white p-4">

@@ -1,7 +1,13 @@
 import type {
+  EmbeddingIndexBuildResponse,
+  EmbeddingVisualizationResponse,
   EventRecord,
+  ImportReviewResponse,
   Job,
+  ProcessingSessionRecord,
   SEIFrame,
+  SimilarVideoMatch,
+  UploadFolderResponse,
   UploadVideoResponse,
   VideoObjectDetections,
   VideoRecord,
@@ -40,6 +46,36 @@ export async function uploadVideo(file: File): Promise<UploadVideoResponse> {
   return parseJsonOrThrow<UploadVideoResponse>(response, "Upload");
 }
 
+export async function uploadVideoFolder(
+  files: File[],
+  relativePaths: string[],
+  displayName?: string,
+): Promise<UploadFolderResponse> {
+  const form = new FormData();
+  files.forEach((file) => form.append("files", file));
+  relativePaths.forEach((relativePath) => form.append("relative_paths", relativePath));
+  if (displayName) {
+    form.append("display_name", displayName);
+  }
+
+  const response = await fetch(`${API_BASE_URL}/videos/upload-folder`, {
+    method: "POST",
+    body: form,
+  });
+  return parseJsonOrThrow<UploadFolderResponse>(response, "Folder upload");
+}
+
+export async function importReviewJson(file: File): Promise<ImportReviewResponse> {
+  const form = new FormData();
+  form.append("file", file);
+
+  const response = await fetch(`${API_BASE_URL}/videos/import-review-json`, {
+    method: "POST",
+    body: form,
+  });
+  return parseJsonOrThrow<ImportReviewResponse>(response, "Review JSON import");
+}
+
 export async function fetchJob(jobId: string): Promise<Job> {
   const response = await fetch(`${API_BASE_URL}/jobs/${jobId}`, { cache: "no-store" });
   return parseJsonOrThrow<Job>(response, "Job fetch");
@@ -70,8 +106,40 @@ export async function fetchVideoObjectDetections(videoId: string): Promise<Video
   return parseJsonOrThrow<VideoObjectDetections>(response, "Video object detections fetch");
 }
 
+export async function fetchProcessingSession(sessionId: string): Promise<ProcessingSessionRecord> {
+  const response = await fetch(`${API_BASE_URL}/processing-sessions/${sessionId}`, { cache: "no-store" });
+  return parseJsonOrThrow<ProcessingSessionRecord>(response, "Processing session fetch");
+}
+
+export async function fetchEmbeddingVisualization(): Promise<EmbeddingVisualizationResponse> {
+  const response = await fetch(`${API_BASE_URL}/retrieval/visualization`, { cache: "no-store" });
+  return parseJsonOrThrow<EmbeddingVisualizationResponse>(response, "Embedding visualization fetch");
+}
+
+export async function fetchSimilarVideos(videoId: string, limit = 8): Promise<SimilarVideoMatch[]> {
+  const response = await fetch(`${API_BASE_URL}/retrieval/videos/${videoId}/neighbors?limit=${limit}`, {
+    cache: "no-store",
+  });
+  return parseJsonOrThrow<SimilarVideoMatch[]>(response, "Similar videos fetch");
+}
+
+export async function rebuildEmbeddingIndex(): Promise<EmbeddingIndexBuildResponse> {
+  const response = await fetch(`${API_BASE_URL}/retrieval/rebuild-index`, {
+    method: "POST",
+  });
+  return parseJsonOrThrow<EmbeddingIndexBuildResponse>(response, "Embedding index rebuild");
+}
+
 export function videoAssetUrl(videoId: string): string {
   return `${API_BASE_URL}/videos/${videoId}/asset`;
+}
+
+export function videoThumbnailUrl(videoId: string): string {
+  return `${API_BASE_URL}/videos/${videoId}/thumbnail`;
+}
+
+export function reviewExportUrl(videoId: string): string {
+  return `${API_BASE_URL}/videos/${videoId}/review-export`;
 }
 
 export function apiBaseUrl(): string {

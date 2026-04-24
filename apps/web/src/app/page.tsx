@@ -11,6 +11,9 @@ export default function HomePage() {
         <Link className="rounded bg-slate-900 px-4 py-2 text-white" href="/upload">
           Upload
         </Link>
+        <Link className="rounded border border-slate-300 px-4 py-2" href="/visualization">
+          Visualization
+        </Link>
         <Link className="rounded border border-slate-300 px-4 py-2" href="/search">
           Search
         </Link>

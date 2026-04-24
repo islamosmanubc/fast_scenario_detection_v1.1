@@ -14,6 +14,7 @@ dependencies = [
   "shared-vision",
   "shared-db",
   "shared-config",
+  "shared-retrieval",
   "shared-schemas",
   "torch>=2.7.0",
   "torchvision>=0.22.0",
@@ -37,6 +38,7 @@ ml-core = { path = "../../packages/ml-core/python", editable = true }
 shared-vision = { path = "../../packages/vision/python", editable = true }
 shared-db = { path = "../../packages/db/python", editable = true }
 shared-config = { path = "../../packages/config/python", editable = true }
+shared-retrieval = { path = "../../packages/retrieval/python", editable = true }
 shared-schemas = { path = "../../packages/schemas/python", editable = true }
 
 [build-system]

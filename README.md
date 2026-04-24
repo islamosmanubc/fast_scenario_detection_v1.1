@@ -39,31 +39,38 @@ Note:
 
 ## Prerequisites
 - Node.js 22+
-- Docker Desktop (Compose v2)
-- Python launcher (`py`) with Python 3.10+
+- Docker Compose v2
+- Python 3.10+
+- `uv`
 
 ## Tooling setup
+Linux/macOS:
+```bash
+corepack prepare pnpm@latest --activate
+```
+
+Windows PowerShell:
 ```powershell
 corepack prepare pnpm@latest --activate
 py -m pip install --user uv
 ```
 
 If `pnpm` or `uv` is not on PATH, use:
-```powershell
+```bash
 corepack pnpm -v
-py -m uv --version
+uv --version
 ```
 
 ## Install dependencies
-```powershell
+```bash
 corepack pnpm install
-py -m uv sync --project apps/api
-py -m uv sync --project apps/worker
+uv sync --project apps/api
+uv sync --project apps/worker
 ```
 
 ## Start local infrastructure
-```powershell
-docker compose up -d
+```bash
+pnpm run up
 ```
 
 Services:
@@ -73,16 +80,39 @@ Services:
 - MinIO Console: `localhost:9001`
 
 ## Run apps
-```powershell
-# API
-powershell -ExecutionPolicy Bypass -File ./scripts/dev/api.ps1
-
-# Worker
-powershell -ExecutionPolicy Bypass -File ./scripts/dev/worker.ps1
-
-# Web
-powershell -ExecutionPolicy Bypass -File ./scripts/dev/web.ps1
+```bash
+pnpm run api
+pnpm run worker
+pnpm run web
 ```
+
+The dev launchers are now cross-platform:
+- Windows uses the existing PowerShell wrappers.
+- Linux/macOS uses matching POSIX shell wrappers.
+- Both paths run the Python services through `uv run --project ...`, so there is no OS-specific virtualenv path handling.
+
+Worker defaults:
+- Local/native Linux now defaults to `OBJECT_DETECTOR_DEVICE=cpu` and `OBJECT_DETECTOR_USE_FP16=false`.
+- To opt into GPU inference, set `OBJECT_DETECTOR_DEVICE=cuda:0` and `OBJECT_DETECTOR_USE_FP16=true`.
+- The Windows PowerShell worker wrapper still defaults to Celery `--pool=solo --concurrency=1`. On Linux the worker uses the default pool unless `CELERY_WORKER_FORCE_SOLO=true` is set.
+
+## Docker App Stack
+For a Linux-friendly full stack that runs API, worker, and web in containers:
+
+```bash
+pnpm run docker:stack
+```
+
+This enables the Compose `app-stack` profile and builds:
+- `infra/docker/api.Dockerfile`
+- `infra/docker/worker.Dockerfile`
+- `infra/docker/web.Dockerfile`
+
+The Docker stack shares `/app/data` between API and worker so uploads, review exports, and processing artifacts are visible to both services.
+
+Notes:
+- Browser upload works out of the box in the Docker stack.
+- `queue-local-folder` still reads from the API host filesystem. In Docker, mount your dataset into the API and worker containers and use the container path.
 
 ## Current processing flow
 1. Open `http://localhost:3000/upload`.
@@ -106,22 +136,20 @@ powershell -ExecutionPolicy Bypass -File ./scripts/dev/web.ps1
 
 `services/sei_extraction/sei_runtime` is used as the SEI extraction runtime source.
 
-Note: on Windows, the worker runs with Celery `--pool=solo --concurrency=1` to avoid `billiard` spawn/permission issues.
-
 ## Run tests
-```powershell
+```bash
 # JavaScript (web + shared TS packages)
 corepack pnpm -r lint
 corepack pnpm -r typecheck
 corepack pnpm -r test
 
 # Python API tests
-py -m uv sync --project apps/api
-py -m uv run --project apps/api pytest apps/api/tests
+uv sync --project apps/api
+uv run --project apps/api python -m pytest apps/api/tests
 
 # Python worker tests (includes easy-event pipeline persistence test)
-py -m uv sync --project apps/worker
-py -m uv run --project apps/worker pytest apps/worker/tests packages/ml-core/python/tests
+uv sync --project apps/worker
+uv run --project apps/worker python -m pytest apps/worker/tests packages/ml-core/python/tests packages/vision/python/tests
 ```
 
 ## Health check

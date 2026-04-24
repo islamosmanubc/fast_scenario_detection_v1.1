@@ -23,8 +23,23 @@ class LocalObjectStorage:
         suffix = Path(source_filename).suffix or ".mp4"
         return self.root / "videos" / f"{video_id}{suffix}"
 
+    def json_path_for(self, video_id: str) -> Path:
+        return self.root / "review_imports" / f"{video_id}.json"
+
+    def save_bytes(self, content: bytes, target: Path) -> Path:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+        return target
+
     def save_upload(self, upload: UploadFile, video_id: str) -> Path:
         target = self.video_path_for(video_id=video_id, source_filename=upload.filename or "upload.mp4")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("wb") as out:
+            shutil.copyfileobj(upload.file, out)
+        return target
+
+    def save_review_json_upload(self, upload: UploadFile, video_id: str) -> Path:
+        target = self.json_path_for(video_id=video_id)
         target.parent.mkdir(parents=True, exist_ok=True)
         with target.open("wb") as out:
             shutil.copyfileobj(upload.file, out)

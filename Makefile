@@ -3,25 +3,25 @@ SHELL := /bin/sh
 .PHONY: up down logs web api worker dev test lint typecheck
 
 up:
-	docker compose up -d
+	sh ./scripts/dev/up.sh
 
 down:
-	docker compose down
+	sh ./scripts/dev/down.sh
 
 logs:
-	docker compose logs -f
+	sh ./scripts/dev/logs.sh
 
 web:
-	corepack pnpm --filter @fast-scenario/web dev
+	sh ./scripts/dev/web.sh
 
 api:
-	cd apps/api && py -m uv run uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+	sh ./scripts/dev/api.sh
 
 worker:
-	cd apps/worker && py -m uv run celery -A worker_app.celery_app.celery_app worker --loglevel=info
+	sh ./scripts/dev/worker.sh
 
 dev:
-	@echo "Run terminals separately: make web, make api, make worker"
+	sh ./scripts/dev/dev.sh
 
 test:
 	corepack pnpm test

@@ -62,8 +62,8 @@ class AppSettings(BaseSettings):
     VECTOR_DB_PROVIDER: str = "pgvector"
     OBJECT_DETECTOR: str = "yolo26"
     OBJECT_DETECTOR_MODEL: str = "yolo26n.pt"
-    OBJECT_DETECTOR_DEVICE: str = "cuda:0"
-    OBJECT_DETECTOR_USE_FP16: bool = True
+    OBJECT_DETECTOR_DEVICE: str = "cpu"
+    OBJECT_DETECTOR_USE_FP16: bool = False
     OBJECT_DETECTOR_SAMPLE_FPS: float = 2.0
     OBJECT_DETECTOR_INPUT_WIDTH: int = 640
     OBJECT_DETECTOR_INPUT_HEIGHT: int = 480
