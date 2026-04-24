@@ -1,8 +1,12 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import ReviewPage from "../app/review/[videoId]/page";
 
+const mockPush = vi.fn();
+const mockFetchSimilarVideos = vi.fn();
+
 vi.mock("next/navigation", () => ({
   useParams: () => ({ videoId: "vid-1" }),
+  useRouter: () => ({ push: mockPush }),
 }));
 
 vi.mock("@/lib/api-client", () => ({
@@ -122,10 +126,39 @@ vi.mock("@/lib/api-client", () => ({
       },
     ],
   })),
+  fetchSimilarVideos: (...args: unknown[]) => mockFetchSimilarVideos(...args),
   videoAssetUrl: vi.fn(() => "http://localhost:8000/api/videos/vid-1/asset"),
+  videoThumbnailUrl: vi.fn((videoId: string) => `http://localhost:8000/api/videos/${videoId}/thumbnail`),
 }));
 
 describe("ReviewPage", () => {
+  beforeEach(() => {
+    mockPush.mockReset();
+    mockFetchSimilarVideos.mockReset();
+    mockFetchSimilarVideos.mockResolvedValue([
+      {
+        video_id: "vid-2",
+        source_filename: "neighbor.mp4",
+        session_id: "session-1",
+        similarity: 0.93,
+        all_tags: ["harsh_turn", "speeding"],
+        major_events: [
+          {
+            event_id: "neighbor-event-1",
+            event_type: "harsh_turn",
+            severity: "high",
+            confidence: 0.91,
+            difficulty_rank: 2,
+            start_time_sec: 0.4,
+            end_time_sec: 0.9,
+            summary: "Neighbor harsh turn event",
+          },
+        ],
+        has_thumbnail_asset: true,
+      },
+    ]);
+  });
+
   it("renders timeline and filmstrip event details", async () => {
     render(<ReviewPage />);
 
@@ -151,5 +184,16 @@ describe("ReviewPage", () => {
     expect(screen.getByText(/Current: .* \(frame 10\)/)).toBeInTheDocument();
     expect(screen.getByLabelText("car estimated distance 60.0 meters")).toBeInTheDocument();
     expect(screen.getByText(/Highlighted in-lane lead vehicle:/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Retrieve Similar Videos" }));
+
+    await waitFor(() => {
+      expect(screen.getByText("neighbor.mp4")).toBeInTheDocument();
+    });
+    expect(screen.getByText(/Similarity: 0.93/)).toBeInTheDocument();
+    expect(screen.getByText("Neighbor harsh turn event")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /neighbor\.mp4/i }));
+    expect(mockPush).toHaveBeenCalledWith("/review/vid-2");
   });
 });

@@ -3,20 +3,58 @@ from __future__ import annotations
 from shared_schemas import (
     EventRecord,
     Job,
+    MajorEventSummary,
     ObjectDetectionBox,
     ObjectDetectionFrame,
+    ProcessingSessionRecord,
+    ProcessingSessionVideoItem,
     SEIFrame,
     TimelineEvent,
     VideoObjectDetections,
     VideoRecord,
 )
-from shared_db.models import Event, Job as JobModel, ObjectDetection, SeiFrame, Video
+from shared_db.models import Event, Job as JobModel, ObjectDetection, ProcessingSession, SeiFrame, Video
+
+
+def _metadata_bool(metadata: dict[str, object], key: str, default: bool) -> bool:
+    raw = metadata.get(key, default)
+    if isinstance(raw, bool):
+        return raw
+    return default
+
+
+def _major_events_from_metadata(metadata: dict[str, object]) -> list[MajorEventSummary]:
+    raw_events = metadata.get("major_events")
+    if not isinstance(raw_events, list):
+        return []
+
+    out: list[MajorEventSummary] = []
+    for raw_event in raw_events:
+        if not isinstance(raw_event, dict):
+            continue
+        try:
+            out.append(
+                MajorEventSummary(
+                    event_id=str(raw_event.get("event_id", "")),
+                    event_type=str(raw_event.get("event_type", "")),
+                    severity=str(raw_event.get("severity", "low")),  # type: ignore[arg-type]
+                    confidence=float(raw_event.get("confidence", 0.0)),
+                    difficulty_rank=int(raw_event.get("difficulty_rank", 0)),
+                    start_time_sec=float(raw_event.get("start_time_sec", 0.0)),
+                    end_time_sec=float(raw_event.get("end_time_sec", 0.0)),
+                    summary=str(raw_event.get("summary", "")),
+                )
+            )
+        except Exception:  # noqa: BLE001
+            continue
+    return out
 
 
 def to_job(job: JobModel) -> Job:
     return Job(
         job_id=job.job_id,
         video_id=job.video_id,
+        session_id=job.session_id,
         status=job.status,
         created_at=job.created_at,
         updated_at=job.updated_at,
@@ -26,8 +64,10 @@ def to_job(job: JobModel) -> Job:
 
 
 def to_video(video: Video) -> VideoRecord:
+    metadata = {k: v for k, v in (video.metadata_json or {}).items()}
     return VideoRecord(
         video_id=video.video_id,
+        session_id=video.session_id,
         source_filename=video.source_filename,
         storage_path=video.storage_path,
         duration_sec=video.duration_sec,
@@ -35,8 +75,11 @@ def to_video(video: Video) -> VideoRecord:
         status=video.status,
         created_at=video.created_at,
         has_embedded_sei=video.has_embedded_sei,
+        has_video_asset=_metadata_bool(metadata, "has_video_asset", True),
+        has_thumbnail_asset="first_frame_thumbnail_filename" in metadata,
+        has_review_export="review_export_filename" in metadata,
         all_tags=list(video.all_tags or []),
-        metadata={k: v for k, v in (video.metadata_json or {}).items()},
+        metadata=metadata,
     )
 
 
@@ -152,4 +195,51 @@ def to_video_object_detections(
         model_name=str(metadata.get("object_detection_model", "")),
         inference_dtype=inference_dtype,  # type: ignore[arg-type]
         frames=grouped_frames,
+    )
+
+
+def to_processing_session_video_item(video: Video, job: JobModel | None) -> ProcessingSessionVideoItem:
+    metadata = video.metadata_json or {}
+    return ProcessingSessionVideoItem(
+        video_id=video.video_id,
+        job_id=job.job_id if job is not None else "",
+        source_filename=video.source_filename,
+        relative_path=str(metadata.get("relative_path")) if metadata.get("relative_path") else None,
+        status=job.status if job is not None else "queued",
+        progress_pct=job.progress_pct if job is not None else 0.0,
+        message=job.message if job is not None else None,
+        has_video_asset=_metadata_bool(metadata, "has_video_asset", True),
+        has_thumbnail_asset="first_frame_thumbnail_filename" in metadata,
+        has_review_export="review_export_filename" in metadata,
+        major_events=_major_events_from_metadata(metadata),
+    )
+
+
+def to_processing_session(
+    session: ProcessingSession,
+    *,
+    status: str,
+    progress_pct: float,
+    queued_videos: int,
+    processing_videos: int,
+    completed_videos: int,
+    failed_videos: int,
+    message: str | None,
+    items: list[ProcessingSessionVideoItem],
+) -> ProcessingSessionRecord:
+    return ProcessingSessionRecord(
+        session_id=session.session_id,
+        source_type=session.source_type,  # type: ignore[arg-type]
+        display_name=session.display_name,
+        status=status,  # type: ignore[arg-type]
+        total_videos=session.total_items,
+        queued_videos=queued_videos,
+        processing_videos=processing_videos,
+        completed_videos=completed_videos,
+        failed_videos=failed_videos,
+        progress_pct=progress_pct,
+        message=message,
+        created_at=session.created_at,
+        updated_at=session.updated_at,
+        items=items,
     )

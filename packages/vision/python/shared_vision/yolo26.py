@@ -158,15 +158,21 @@ class Yolo26Detector:
 
         return YOLO(model_name)
 
-    def _require_cuda(self) -> None:
+    def _resolve_runtime_settings(self) -> tuple[str, bool]:
         import torch
 
-        if not self._config.device.startswith("cuda"):
-            raise ValueError(f"Object detector must run on GPU, got device '{self._config.device}'")
-        if not torch.cuda.is_available():
+        device = self._config.device.strip()
+        if not device:
+            raise ValueError("Object detector device must not be empty")
+
+        normalized_device = device.lower()
+        if normalized_device.startswith("cuda") and not torch.cuda.is_available():
             raise RuntimeError(
-                "CUDA is not available. Install a CUDA-enabled PyTorch build and run the worker on a GPU host."
+                "CUDA is not available. Set OBJECT_DETECTOR_DEVICE=cpu or run the worker on a GPU host."
             )
+
+        use_fp16 = self._config.use_fp16 and normalized_device.startswith("cuda")
+        return device, use_fp16
 
     def _get_model(self) -> object:
         if self._model is None:
@@ -174,13 +180,13 @@ class Yolo26Detector:
         return self._model
 
     def load_model(self) -> None:
-        self._require_cuda()
+        self._resolve_runtime_settings()
         self._get_model()
 
     def detect(self, sampled_video: SampledVideoBatch) -> VideoDetectionBatch:
         import time
 
-        self._require_cuda()
+        device, use_fp16 = self._resolve_runtime_settings()
         model = self._get_model()
         images = [frame.image for frame in sampled_video.frames]
         batch_size = len(images)
@@ -197,8 +203,8 @@ class Yolo26Detector:
             source=images,
             conf=self._config.confidence_threshold,
             imgsz=(self._config.input_height, self._config.input_width),
-            device=self._config.device,
-            half=self._config.use_fp16,
+            device=device,
+            half=use_fp16,
             batch=batch_size,
             stream=False,
             verbose=False,
@@ -256,7 +262,7 @@ class Yolo26Detector:
             input_height=sampled_video.input_height,
             confidence_threshold=self._config.confidence_threshold,
             model_name=self._config.model_name,
-            inference_dtype="fp16" if self._config.use_fp16 else "fp32",
+            inference_dtype="fp16" if use_fp16 else "fp32",
             frames=frames,
             runtime_sec={
                 "inference": round(inference_sec, 3),

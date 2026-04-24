@@ -7,6 +7,7 @@ dependencies = [
   "alembic>=1.14.1",
   "celery[redis]>=5.4.0",
   "fastapi>=0.116.1",
+  "numpy>=1.26.4",
   "psycopg[binary]>=3.2.9",
   "pydantic>=2.7.0",
   "pydantic-settings>=2.2.1",
@@ -14,6 +15,7 @@ dependencies = [
   "sqlalchemy>=2.0.38",
   "ml-core",
   "shared-db",
+  "shared-retrieval",
   "uvicorn[standard]>=0.35.0",
   "shared-config",
   "shared-schemas"
@@ -33,6 +35,7 @@ default-groups = ["dev"]
 [tool.uv.sources]
 ml-core = { path = "../../packages/ml-core/python", editable = true }
 shared-db = { path = "../../packages/db/python", editable = true }
+shared-retrieval = { path = "../../packages/retrieval/python", editable = true }
 shared-config = { path = "../../packages/config/python", editable = true }
 shared-schemas = { path = "../../packages/schemas/python", editable = true }
 

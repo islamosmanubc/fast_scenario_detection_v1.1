@@ -269,6 +269,10 @@ def test_process_video_persists_sei_and_events(monkeypatch, tmp_path: Path) -> N
             ],
         ),
     )
+    monkeypatch.setattr(
+        "worker_app.tasks._extract_first_frame_thumbnail",
+        lambda _video_path, output_path: output_path.write_bytes(b"jpg") is not None,
+    )
 
     result = process_video(
         job_id="job-1",
@@ -317,7 +321,11 @@ def test_process_video_persists_sei_and_events(monkeypatch, tmp_path: Path) -> N
     assert metadata["object_detection_count"] == 6
     assert metadata["tailgating_event_count"] >= 1
     assert metadata["near_collision_event_count"] >= 1
+    assert metadata["review_export_filename"] == "review_export.json"
+    assert metadata["major_events"][0]["event_type"] in event_types
     assert "processing_step_durations_sec" in metadata
     assert (artifacts_dir / "video-1" / "sei_frames.csv").exists()
     assert (artifacts_dir / "video-1" / "events.json").exists()
     assert (artifacts_dir / "video-1" / "object_detections.json").exists()
+    assert (artifacts_dir / "video-1" / "review_export.json").exists()
+    assert (artifacts_dir / "video-1" / "first_frame.jpg").exists()

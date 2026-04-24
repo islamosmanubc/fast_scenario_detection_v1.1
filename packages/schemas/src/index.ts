@@ -1,8 +1,11 @@
 export type JobStatus = "queued" | "processing" | "completed" | "failed";
+export type UploadSourceType = "single_video" | "video_folder" | "review_json";
+export type ProcessingSessionStatus = "queued" | "processing" | "completed" | "failed" | "partial";
 
 export type Job = {
   job_id: string;
   video_id: string | null;
+  session_id?: string | null;
   status: JobStatus;
   created_at: string;
   updated_at: string;
@@ -17,10 +20,30 @@ export type UploadVideoResponse = {
   message: string;
 };
 
+export type UploadFolderResponse = {
+  session_id: string;
+  status: ProcessingSessionStatus;
+  total_videos: number;
+  message: string;
+};
+
+export type QueueLocalFolderRequest = {
+  folder_path: string;
+  display_name?: string | null;
+  recursive?: boolean;
+};
+
+export type ImportReviewResponse = {
+  video_id: string;
+  status: VideoStatus;
+  message: string;
+};
+
 export type VideoStatus = "uploaded" | "processing" | "completed" | "failed";
 
 export type VideoRecord = {
   video_id: string;
+  session_id?: string | null;
   source_filename: string;
   storage_path?: string;
   duration_sec: number;
@@ -28,6 +51,9 @@ export type VideoRecord = {
   status: VideoStatus;
   created_at: string;
   has_embedded_sei: boolean;
+  has_video_asset?: boolean;
+  has_thumbnail_asset?: boolean;
+  has_review_export?: boolean;
   all_tags: string[];
   metadata: Record<string, unknown>;
 };
@@ -129,4 +155,105 @@ export type SEIFrame = {
   latitude_deg: number | null;
   longitude_deg: number | null;
   speed_limit_mps: number | null;
+};
+
+export type MajorEventSummary = {
+  event_id: string;
+  event_type: string;
+  severity: EventSeverity;
+  confidence: number;
+  difficulty_rank: number;
+  start_time_sec: number;
+  end_time_sec: number;
+  summary: string;
+};
+
+export type ProcessingSessionVideoItem = {
+  video_id: string;
+  job_id: string;
+  source_filename: string;
+  relative_path?: string | null;
+  status: JobStatus;
+  progress_pct?: number;
+  message?: string | null;
+  has_video_asset?: boolean;
+  has_thumbnail_asset?: boolean;
+  has_review_export?: boolean;
+  major_events: MajorEventSummary[];
+};
+
+export type ProcessingSessionRecord = {
+  session_id: string;
+  source_type: UploadSourceType;
+  display_name: string;
+  status: ProcessingSessionStatus;
+  total_videos: number;
+  queued_videos: number;
+  processing_videos: number;
+  completed_videos: number;
+  failed_videos: number;
+  progress_pct: number;
+  message?: string | null;
+  created_at: string;
+  updated_at: string;
+  items: ProcessingSessionVideoItem[];
+};
+
+export type ReviewExportData = {
+  export_version: string;
+  exported_at: string;
+  video: VideoRecord;
+  timeline: VideoTimeline;
+  events: EventRecord[];
+  sei_frames: SEIFrame[];
+  object_detections: VideoObjectDetections;
+  major_events: MajorEventSummary[];
+};
+
+export type SimilarVideoMatch = {
+  video_id: string;
+  source_filename: string;
+  session_id?: string | null;
+  similarity: number;
+  all_tags: string[];
+  major_events: MajorEventSummary[];
+  has_thumbnail_asset: boolean;
+};
+
+export type EmbeddingVisualizationPoint = {
+  video_id: string;
+  source_filename: string;
+  session_id?: string | null;
+  x: number;
+  y: number;
+  cluster_id?: number | null;
+  cluster_label?: string | null;
+  all_tags: string[];
+  dominant_event_types: string[];
+  major_events: MajorEventSummary[];
+  has_thumbnail_asset: boolean;
+};
+
+export type EmbeddingVisualizationLabel = {
+  cluster_id: number;
+  label: string;
+  x: number;
+  y: number;
+  video_count: number;
+  dominant_event_types: string[];
+};
+
+export type EmbeddingVisualizationResponse = {
+  embedding_version: string;
+  total_videos: number;
+  points: EmbeddingVisualizationPoint[];
+  labels: EmbeddingVisualizationLabel[];
+};
+
+export type EmbeddingIndexBuildResponse = {
+  status: "completed" | "partial" | "failed";
+  embedding_version: string;
+  indexed_videos: number;
+  skipped_videos: number;
+  message: string;
 };

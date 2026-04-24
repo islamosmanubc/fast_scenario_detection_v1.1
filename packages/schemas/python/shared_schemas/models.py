@@ -6,11 +6,14 @@ from pydantic import BaseModel, Field
 JobStatus = Literal["queued", "processing", "completed", "failed"]
 VideoStatus = Literal["uploaded", "processing", "completed", "failed"]
 EventSeverity = Literal["low", "medium", "high", "critical"]
+UploadSourceType = Literal["single_video", "video_folder", "review_json"]
+ProcessingSessionStatus = Literal["queued", "processing", "completed", "failed", "partial"]
 
 
 class Job(BaseModel):
     job_id: str
     video_id: str | None = None
+    session_id: str | None = None
     status: JobStatus
     created_at: datetime
     updated_at: datetime
@@ -25,8 +28,28 @@ class UploadVideoResponse(BaseModel):
     message: str
 
 
+class UploadFolderResponse(BaseModel):
+    session_id: str
+    status: ProcessingSessionStatus
+    total_videos: int
+    message: str
+
+
+class QueueLocalFolderRequest(BaseModel):
+    folder_path: str
+    display_name: str | None = None
+    recursive: bool = True
+
+
+class ImportReviewResponse(BaseModel):
+    video_id: str
+    status: VideoStatus
+    message: str
+
+
 class VideoRecord(BaseModel):
     video_id: str
+    session_id: str | None = None
     source_filename: str
     storage_path: str | None = None
     duration_sec: float
@@ -34,6 +57,9 @@ class VideoRecord(BaseModel):
     status: VideoStatus
     created_at: datetime
     has_embedded_sei: bool
+    has_video_asset: bool = True
+    has_thumbnail_asset: bool = False
+    has_review_export: bool = False
     all_tags: list[str] = Field(default_factory=list)
     metadata: dict[str, object] = Field(default_factory=dict)
 
@@ -133,3 +159,104 @@ class SEIFrame(BaseModel):
     latitude_deg: float | None = None
     longitude_deg: float | None = None
     speed_limit_mps: float | None = None
+
+
+class MajorEventSummary(BaseModel):
+    event_id: str
+    event_type: str
+    severity: EventSeverity
+    confidence: float
+    difficulty_rank: int
+    start_time_sec: float
+    end_time_sec: float
+    summary: str
+
+
+class ProcessingSessionVideoItem(BaseModel):
+    video_id: str
+    job_id: str
+    source_filename: str
+    relative_path: str | None = None
+    status: JobStatus
+    progress_pct: float | None = None
+    message: str | None = None
+    has_video_asset: bool = True
+    has_thumbnail_asset: bool = False
+    has_review_export: bool = False
+    major_events: list[MajorEventSummary] = Field(default_factory=list)
+
+
+class ProcessingSessionRecord(BaseModel):
+    session_id: str
+    source_type: UploadSourceType
+    display_name: str
+    status: ProcessingSessionStatus
+    total_videos: int
+    queued_videos: int
+    processing_videos: int
+    completed_videos: int
+    failed_videos: int
+    progress_pct: float
+    message: str | None = None
+    created_at: datetime
+    updated_at: datetime
+    items: list[ProcessingSessionVideoItem] = Field(default_factory=list)
+
+
+class ReviewExportData(BaseModel):
+    export_version: str = "review-export/v1"
+    exported_at: datetime
+    video: VideoRecord
+    timeline: VideoTimeline
+    events: list[EventRecord] = Field(default_factory=list)
+    sei_frames: list[SEIFrame] = Field(default_factory=list)
+    object_detections: VideoObjectDetections
+    major_events: list[MajorEventSummary] = Field(default_factory=list)
+
+
+class SimilarVideoMatch(BaseModel):
+    video_id: str
+    source_filename: str
+    session_id: str | None = None
+    similarity: float
+    all_tags: list[str] = Field(default_factory=list)
+    major_events: list[MajorEventSummary] = Field(default_factory=list)
+    has_thumbnail_asset: bool = False
+
+
+class EmbeddingVisualizationPoint(BaseModel):
+    video_id: str
+    source_filename: str
+    session_id: str | None = None
+    x: float
+    y: float
+    cluster_id: int | None = None
+    cluster_label: str | None = None
+    all_tags: list[str] = Field(default_factory=list)
+    dominant_event_types: list[str] = Field(default_factory=list)
+    major_events: list[MajorEventSummary] = Field(default_factory=list)
+    has_thumbnail_asset: bool = False
+
+
+class EmbeddingVisualizationLabel(BaseModel):
+    cluster_id: int
+    label: str
+    x: float
+    y: float
+    video_count: int
+    dominant_event_types: list[str] = Field(default_factory=list)
+
+
+class EmbeddingVisualizationResponse(BaseModel):
+    embedding_version: str
+    total_videos: int
+    points: list[EmbeddingVisualizationPoint] = Field(default_factory=list)
+    labels: list[EmbeddingVisualizationLabel] = Field(default_factory=list)
+
+
+class EmbeddingIndexBuildResponse(BaseModel):
+    status: Literal["completed", "partial", "failed"]
+    embedding_version: str
+    indexed_videos: int
+    skipped_videos: int
+    message: str

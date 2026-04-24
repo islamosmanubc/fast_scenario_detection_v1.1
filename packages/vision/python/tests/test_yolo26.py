@@ -49,7 +49,9 @@ class _FakeModel:
 
     def predict(self, **kwargs: object) -> list[_FakeResult]:
         self.predict_calls.append(kwargs)
-        return [_FakeResult(), _FakeResult()]
+        source = kwargs.get("source")
+        source_count = len(source) if isinstance(source, list) else 1
+        return [_FakeResult() for _ in range(source_count)]
 
 
 def test_detector_passes_list_of_frames_to_ultralytics(monkeypatch) -> None:
@@ -89,3 +91,36 @@ def test_detector_passes_list_of_frames_to_ultralytics(monkeypatch) -> None:
     assert source[0] is sampled_video.frames[0].image
     assert fake_model.predict_calls[0]["batch"] == 2
     assert batch.frames[0].detections[0].class_name == "car"
+
+
+def test_detector_allows_cpu_and_disables_fp16(monkeypatch) -> None:
+    fake_torch = SimpleNamespace(
+        cuda=SimpleNamespace(
+            is_available=lambda: False,
+            synchronize=lambda: None,
+        )
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    fake_model = _FakeModel()
+    detector = Yolo26Detector(
+        Yolo26DetectorConfig(device="cpu", use_fp16=True),
+        model_loader=lambda _: fake_model,
+    )
+    sampled_video = SampledVideoBatch(
+        source_fps=24.0,
+        frame_count=240,
+        sample_interval_frames=12,
+        sampled_fps=2.0,
+        input_width=640,
+        input_height=480,
+        frames=[
+            SampledVideoFrame(0, 0.0, np.zeros((480, 640, 3), dtype=np.uint8)),
+        ],
+    )
+
+    batch = detector.detect(sampled_video)
+
+    assert fake_model.predict_calls[0]["device"] == "cpu"
+    assert fake_model.predict_calls[0]["half"] is False
+    assert batch.inference_dtype == "fp32"

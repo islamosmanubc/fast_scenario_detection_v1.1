@@ -1,2 +1,9 @@
 $ErrorActionPreference = "Stop"
-docker compose down
+$scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$repoRoot = (Resolve-Path (Join-Path $scriptDir "..\..")).Path
+Push-Location $repoRoot
+try {
+  docker compose down
+} finally {
+  Pop-Location
+}
