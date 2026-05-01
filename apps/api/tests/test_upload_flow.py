@@ -333,6 +333,80 @@ def test_queue_local_folder_uses_existing_video_files(monkeypatch, tmp_path: Pat
     assert asset_response.content in {b"front-video-1", b"front-video-2"}
 
 
+def test_queue_local_folder_accepts_symlinked_video_files(monkeypatch, tmp_path: Path) -> None:
+    db_path = tmp_path / "api.sqlite"
+    storage_dir = tmp_path / "storage"
+    source_folder = tmp_path / "downloads" / "2026-04-07_09-57-16-front"
+    links_folder = tmp_path / "front_videos_links"
+    source_folder.mkdir(parents=True)
+    links_folder.mkdir()
+    source_video = source_folder / "2026-04-07_09-57-16-front.mp4"
+    linked_video = links_folder / source_video.name
+    source_video.write_bytes(b"front-video")
+    linked_video.symlink_to(source_video)
+
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_path.as_posix()}")
+    monkeypatch.setenv("OBJECT_STORAGE_ROOT_DIR", storage_dir.as_posix())
+    monkeypatch.setenv("AUTO_CREATE_DB_SCHEMA", "true")
+
+    app_config.get_settings.cache_clear()
+    db_session._session_factory.cache_clear()  # type: ignore[attr-defined]
+    db_session.init_database()
+
+    dispatched_storage_paths: list[str] = []
+
+    def fake_dispatch(job_id: str, video_id: str, storage_path: str, source_filename: str) -> str:
+        dispatched_storage_paths.append(storage_path)
+        _, session_factory = db_session._session_factory()  # type: ignore[attr-defined]
+        with session_factory() as session:
+            video = session.get(Video, video_id)
+            job = session.get(Job, job_id)
+            assert video is not None
+            assert job is not None
+
+            video.status = "completed"
+            video.duration_sec = 1.0
+            video.fps = 36.0
+            video.has_embedded_sei = True
+            video.all_tags = ["harsh_turn"]
+            video.metadata_json = {
+                **(video.metadata_json or {}),
+                "review_export_filename": "review_export.json",
+            }
+            job.status = "completed"
+            job.progress_pct = 100.0
+            job.message = f"Finished {source_filename}"
+            session.commit()
+        return "fake-symlink-folder-task-id"
+
+    monkeypatch.setattr("app.api.routes.videos.dispatch_video_processing", fake_dispatch)
+
+    client = TestClient(app)
+    response = client.post(
+        "/api/videos/queue-local-folder",
+        json={
+            "folder_path": links_folder.as_posix(),
+            "display_name": "front_videos_links",
+            "recursive": True,
+        },
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["total_videos"] == 1
+
+    session_response = client.get(f"/api/processing-sessions/{payload['session_id']}")
+    assert session_response.status_code == 200
+    session_payload = session_response.json()
+    assert session_payload["items"][0]["relative_path"] == "2026-04-07_09-57-16-front.mp4"
+    assert dispatched_storage_paths == [str(source_video.resolve())]
+
+    video_id = session_payload["items"][0]["video_id"]
+    asset_response = client.get(f"/api/videos/{video_id}/asset")
+    assert asset_response.status_code == 200
+    assert asset_response.content == b"front-video"
+
+
 def test_import_review_json_creates_video_without_original_asset(monkeypatch, tmp_path: Path) -> None:
     db_path = tmp_path / "api.sqlite"
     storage_dir = tmp_path / "storage"

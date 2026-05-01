@@ -324,20 +324,21 @@ def queue_local_video_folder(
         raise HTTPException(status_code=400, detail=f"Local folder path is not a directory: {folder_path}")
 
     iterator = folder_path.rglob("*") if request.recursive else folder_path.glob("*")
-    mp4_files = sorted((path.resolve() for path in iterator if _is_mp4_path(path)), key=lambda path: str(path).lower())
+    mp4_files = sorted((path for path in iterator if _is_mp4_path(path)), key=lambda path: str(path).lower())
     if not mp4_files:
         raise HTTPException(status_code=400, detail=f"No .mp4 files were found under: {folder_path}")
 
     entries: list[dict[str, object]] = []
     for file_path in mp4_files:
         relative_path = _normalize_relative_path(file_path.relative_to(folder_path).as_posix())
+        resolved_file_path = file_path.resolve()
         entries.append(
             {
                 "source_filename": file_path.name,
-                "storage_path": str(file_path),
+                "storage_path": str(resolved_file_path),
                 "relative_path": relative_path,
                 "metadata_overrides": {
-                    "local_source_path": str(file_path),
+                    "local_source_path": str(resolved_file_path),
                     "source_folder_path": str(folder_path),
                     "ingest_mode": "local_path",
                 },
