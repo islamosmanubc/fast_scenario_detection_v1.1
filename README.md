@@ -94,7 +94,10 @@ The dev launchers are now cross-platform:
 Worker defaults:
 - Local/native Linux now defaults to `OBJECT_DETECTOR_DEVICE=cpu` and `OBJECT_DETECTOR_USE_FP16=false`.
 - To opt into GPU inference, set `OBJECT_DETECTOR_DEVICE=cuda:0` and `OBJECT_DETECTOR_USE_FP16=true`.
-- The Windows PowerShell worker wrapper still defaults to Celery `--pool=solo --concurrency=1`. On Linux the worker uses the default pool unless `CELERY_WORKER_FORCE_SOLO=true` is set.
+- Local/native workers default to Celery `--pool=solo --concurrency=1` and `--prefetch-multiplier=1` so GPU inference processes one video at a time.
+- YOLO inference defaults to `OBJECT_DETECTOR_BATCH_SIZE=8`, which limits how many sampled frames from one video are sent to the GPU at once.
+- `pnpm run ...` loads `.env`, so local worker concurrency can be changed there.
+- To opt into parallel processing, set `CELERY_WORKER_FORCE_SOLO=false` and `CELERY_WORKER_CONCURRENCY=<n>` in `.env`. Keep `OBJECT_DETECTOR_BATCH_SIZE` small when using GPU concurrency.
 
 ## Docker App Stack
 For a Linux-friendly full stack that runs API, worker, and web in containers:

@@ -17,6 +17,7 @@ def _get_yolo26_detector(
     confidence_threshold: float,
     input_width: int,
     input_height: int,
+    batch_size: int,
 ) -> Yolo26Detector:
     return Yolo26Detector(
         Yolo26DetectorConfig(
@@ -26,6 +27,7 @@ def _get_yolo26_detector(
             confidence_threshold=confidence_threshold,
             input_width=input_width,
             input_height=input_height,
+            batch_size=batch_size,
         )
     )
 
@@ -64,6 +66,7 @@ def run_video_object_detection(
         settings.OBJECT_DETECTOR_CONFIDENCE_THRESHOLD,
         settings.OBJECT_DETECTOR_INPUT_WIDTH,
         settings.OBJECT_DETECTOR_INPUT_HEIGHT,
+        settings.OBJECT_DETECTOR_BATCH_SIZE,
     )
     load_start = time.perf_counter()
     detector.load_model()

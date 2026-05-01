@@ -93,6 +93,40 @@ def test_detector_passes_list_of_frames_to_ultralytics(monkeypatch) -> None:
     assert batch.frames[0].detections[0].class_name == "car"
 
 
+def test_detector_chunks_frames_by_configured_batch_size(monkeypatch) -> None:
+    fake_torch = SimpleNamespace(
+        cuda=SimpleNamespace(
+            is_available=lambda: True,
+            synchronize=lambda: None,
+        )
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    fake_model = _FakeModel()
+    detector = Yolo26Detector(
+        Yolo26DetectorConfig(batch_size=2),
+        model_loader=lambda _: fake_model,
+    )
+    sampled_video = SampledVideoBatch(
+        source_fps=10.0,
+        frame_count=50,
+        sample_interval_frames=10,
+        sampled_fps=1.0,
+        input_width=640,
+        input_height=480,
+        frames=[
+            SampledVideoFrame(index * 10, float(index), np.zeros((480, 640, 3), dtype=np.uint8))
+            for index in range(5)
+        ],
+    )
+
+    batch = detector.detect(sampled_video)
+
+    assert [call["batch"] for call in fake_model.predict_calls] == [2, 2, 1]
+    assert [len(call["source"]) for call in fake_model.predict_calls] == [2, 2, 1]
+    assert len(batch.frames) == 5
+
+
 def test_detector_allows_cpu_and_disables_fp16(monkeypatch) -> None:
     fake_torch = SimpleNamespace(
         cuda=SimpleNamespace(

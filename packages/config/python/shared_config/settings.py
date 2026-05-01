@@ -67,6 +67,7 @@ class AppSettings(BaseSettings):
     OBJECT_DETECTOR_SAMPLE_FPS: float = 2.0
     OBJECT_DETECTOR_INPUT_WIDTH: int = 640
     OBJECT_DETECTOR_INPUT_HEIGHT: int = 480
+    OBJECT_DETECTOR_BATCH_SIZE: int = 8
     OBJECT_DETECTOR_CONFIDENCE_THRESHOLD: float = 0.3
     TRACKER: str = "bytetrack"
 
