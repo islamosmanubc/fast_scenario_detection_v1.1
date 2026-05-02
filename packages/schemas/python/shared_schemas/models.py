@@ -8,6 +8,8 @@ VideoStatus = Literal["uploaded", "processing", "completed", "failed"]
 EventSeverity = Literal["low", "medium", "high", "critical"]
 UploadSourceType = Literal["single_video", "video_folder", "review_json"]
 ProcessingSessionStatus = Literal["queued", "processing", "completed", "failed", "partial"]
+EmbeddingPointType = Literal["video", "event", "time_series"]
+EventModelEmbeddingBuildState = Literal["not_started", "queued", "processing", "completed", "partial", "failed"]
 
 
 class Job(BaseModel):
@@ -215,9 +217,19 @@ class ReviewExportData(BaseModel):
 
 
 class SimilarVideoMatch(BaseModel):
+    point_id: str | None = None
+    point_type: EmbeddingPointType | None = None
     video_id: str
     source_filename: str
     session_id: str | None = None
+    event_id: str | None = None
+    event_type: str | None = None
+    event_confidence: float | None = None
+    event_severity: EventSeverity | None = None
+    event_summary: str | None = None
+    start_time_sec: float | None = None
+    end_time_sec: float | None = None
+    embedding_model: str | None = None
     similarity: float
     all_tags: list[str] = Field(default_factory=list)
     major_events: list[MajorEventSummary] = Field(default_factory=list)
@@ -225,9 +237,20 @@ class SimilarVideoMatch(BaseModel):
 
 
 class EmbeddingVisualizationPoint(BaseModel):
+    point_id: str | None = None
+    point_type: EmbeddingPointType = "video"
+    embedding_model: str | None = None
     video_id: str
     source_filename: str
     session_id: str | None = None
+    event_id: str | None = None
+    event_type: str | None = None
+    event_confidence: float | None = None
+    event_severity: EventSeverity | None = None
+    event_summary: str | None = None
+    start_time_sec: float | None = None
+    end_time_sec: float | None = None
+    time_bucket_index: int | None = None
     x: float
     y: float
     cluster_id: int | None = None
@@ -252,6 +275,12 @@ class EmbeddingVisualizationResponse(BaseModel):
     total_videos: int
     points: list[EmbeddingVisualizationPoint] = Field(default_factory=list)
     labels: list[EmbeddingVisualizationLabel] = Field(default_factory=list)
+    video_points: list[EmbeddingVisualizationPoint] = Field(default_factory=list)
+    video_labels: list[EmbeddingVisualizationLabel] = Field(default_factory=list)
+    event_points: list[EmbeddingVisualizationPoint] = Field(default_factory=list)
+    event_labels: list[EmbeddingVisualizationLabel] = Field(default_factory=list)
+    time_series_points: list[EmbeddingVisualizationPoint] = Field(default_factory=list)
+    time_series_labels: list[EmbeddingVisualizationLabel] = Field(default_factory=list)
 
 
 class EmbeddingIndexBuildResponse(BaseModel):
@@ -259,4 +288,24 @@ class EmbeddingIndexBuildResponse(BaseModel):
     embedding_version: str
     indexed_videos: int
     skipped_videos: int
+    message: str
+
+
+class EventModelEmbeddingBuildStatus(BaseModel):
+    status: EventModelEmbeddingBuildState
+    task_id: str | None = None
+    total_videos: int = 0
+    cached_videos: int = 0
+    missing_videos: int = 0
+    total_event_windows: int = 0
+    chronos_event_windows: int = 0
+    cosmos_event_windows: int = 0
+    complete_event_windows: int = 0
+    unavailable_event_windows: int = 0
+    resolved_event_windows: int = 0
+    processed_videos: int = 0
+    current_video_id: str | None = None
+    started_at: datetime | None = None
+    updated_at: datetime | None = None
+    completed_at: datetime | None = None
     message: str

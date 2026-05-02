@@ -332,6 +332,20 @@ def test_queue_local_folder_uses_existing_video_files(monkeypatch, tmp_path: Pat
     assert asset_response.status_code == 200
     assert asset_response.content in {b"front-video-1", b"front-video-2"}
 
+    duplicate_response = client.post(
+        "/api/videos/queue-local-folder",
+        json={
+            "folder_path": local_folder.as_posix(),
+            "display_name": "front_videos_again",
+            "recursive": True,
+        },
+    )
+    assert duplicate_response.status_code == 409
+    assert duplicate_response.json()["detail"] == (
+        "No new videos queued; skipped 2 already queued or processed local videos."
+    )
+    assert dispatched_storage_paths == [str(first_video.resolve()), str(second_video.resolve())]
+
 
 def test_queue_local_folder_accepts_symlinked_video_files(monkeypatch, tmp_path: Path) -> None:
     db_path = tmp_path / "api.sqlite"

@@ -60,6 +60,8 @@ class AppSettings(BaseSettings):
     ENABLE_MAP_SPEED_LIMITS: bool = True
 
     VECTOR_DB_PROVIDER: str = "pgvector"
+    EVENT_EMBEDDING_CHRONOS_BATCH_SIZE: int = 64
+    EVENT_EMBEDDING_COSMOS_BATCH_SIZE: int = 4
     OBJECT_DETECTOR: str = "yolo26"
     OBJECT_DETECTOR_MODEL: str = "yolo26n.pt"
     OBJECT_DETECTOR_DEVICE: str = "cpu"

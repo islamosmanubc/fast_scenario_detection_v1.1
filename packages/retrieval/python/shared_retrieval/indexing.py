@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import json
 import math
+import hashlib
+import shutil
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 from sklearn.cluster import KMeans
@@ -25,6 +29,31 @@ from shared_schemas import (
 )
 
 EMBEDDING_VERSION = "event-mixture-svd-tsne-v3"
+_DYNAMIC_TSNE_POINT_LIMIT = 900
+_EVENT_WINDOW_SEC = 8.0
+_MODEL_EMBEDDING_CACHE_FILENAME = "event_model_embeddings.json"
+_ZVEC_EVENT_DATABASE_VERSION = "zvec-event-vector-database/v2"
+_ZVEC_EVENT_DATABASE_DIRNAME = ".zvec_event_vectors"
+_ZVEC_EVENT_DATABASE_MANIFEST = ".zvec_event_vectors_manifest.json"
+_ZVEC_EVENT_COLLECTION = "events"
+_ZVEC_CHRONOS_FIELD = "chronos_dense"
+_ZVEC_COSMOS_FIELD = "cosmos_dense"
+_CHRONOS_MODEL_NAME = "amazon/chronos-2"
+_CHRONOS_POOLING = "mean_variates_tokens"
+_COSMOS_MODEL_NAME = "nvidia/Cosmos-Embed1-448p"
+_COSMOS_FRAMES_PER_WINDOW = 8
+_ZVEC_OUTPUT_FIELDS = [
+    "video_id",
+    "event_id",
+    "source_filename",
+    "session_id",
+    "event_type",
+    "event_confidence",
+    "event_severity",
+    "event_summary",
+    "start_time_sec",
+    "end_time_sec",
+]
 
 _EVENT_TYPES: tuple[str, ...] = (
     "harsh_brake",
@@ -82,6 +111,20 @@ class _FinalizedEmbedding:
     feature_summary: dict[str, float | int | list[str]]
 
 
+@dataclass(slots=True)
+class _RawVisualizationPoint:
+    point: EmbeddingVisualizationPoint
+    vector: list[float]
+
+
+@dataclass(slots=True)
+class _CachedEventEmbeddings:
+    chronos_vectors: dict[str, list[float]]
+    cosmos_vectors: dict[str, list[float]]
+    chronos_model: str
+    cosmos_model: str
+
+
 def _safe_ratio(numerator: float, denominator: float) -> float:
     if denominator <= 0:
         return 0.0
@@ -133,6 +176,23 @@ def _major_events_from_metadata(metadata: dict[str, object]) -> list[MajorEventS
 
 def _display_event_label(event_type: str) -> str:
     return event_type.replace("_", " ").title()
+
+
+def _severity_score(severity: str) -> float:
+    return _SEVERITY_WEIGHTS.get(severity, 0.0)
+
+
+def _difficulty_rank_from_severity(severity: str) -> int:
+    score = _severity_score(severity)
+    if score >= 1.0:
+        return 5
+    if score >= 0.75:
+        return 4
+    if score >= 0.5:
+        return 3
+    if score >= 0.25:
+        return 2
+    return 1
 
 
 def _categorize_object_class(class_name: str) -> str:
@@ -457,6 +517,12 @@ def _compute_projection(matrix: np.ndarray) -> list[tuple[float, float]]:
     return [(float(row[0]), float(row[1])) for row in normalized]
 
 
+def _compute_dynamic_projection(matrix: np.ndarray) -> list[tuple[float, float]]:
+    if matrix.shape[0] > _DYNAMIC_TSNE_POINT_LIMIT:
+        return _fallback_projection(matrix)
+    return _compute_projection(matrix)
+
+
 def _choose_cluster_count(matrix: np.ndarray, dominant_event_types: list[list[str]]) -> int:
     sample_count = matrix.shape[0]
     if sample_count <= 1:
@@ -733,9 +799,760 @@ def _build_visualization_labels(points: list[EmbeddingVisualizationPoint]) -> li
     return labels
 
 
+def _point_primary_event(point: EmbeddingVisualizationPoint) -> str:
+    if point.event_type:
+        return point.event_type
+    if point.dominant_event_types:
+        return point.dominant_event_types[0]
+    if point.major_events:
+        return point.major_events[0].event_type
+    if point.all_tags:
+        return point.all_tags[0]
+    return "baseline_driving"
+
+
+def _assign_primary_event_clusters(points: list[EmbeddingVisualizationPoint], *, label_suffix: str) -> None:
+    event_types = sorted({_point_primary_event(point) for point in points})
+    cluster_ids = {event_type: index for index, event_type in enumerate(event_types)}
+    for point in points:
+        event_type = _point_primary_event(point)
+        cluster_id = cluster_ids[event_type]
+        point.cluster_id = cluster_id
+        point.cluster_label = f"{_display_event_label(event_type)} {label_suffix}"
+
+
+def _event_to_major_summary(event: object) -> MajorEventSummary:
+    severity = str(getattr(event, "severity", "low"))
+    if severity not in _SEVERITY_WEIGHTS:
+        severity = "low"
+    return MajorEventSummary(
+        event_id=str(getattr(event, "event_id", "")),
+        event_type=str(getattr(event, "event_type", "baseline_driving")),
+        severity=severity,  # type: ignore[arg-type]
+        confidence=float(getattr(event, "confidence", 0.0)),
+        difficulty_rank=_difficulty_rank_from_severity(severity),
+        start_time_sec=float(getattr(event, "start_time_sec", 0.0)),
+        end_time_sec=float(getattr(event, "end_time_sec", 0.0)),
+        summary=str(getattr(event, "summary", "")),
+    )
+
+
+def _major_summary_for_event(review_export: ReviewExportData, event: object) -> MajorEventSummary:
+    event_id = str(getattr(event, "event_id", ""))
+    for major_event in review_export.major_events:
+        if major_event.event_id == event_id:
+            return major_event
+    return _event_to_major_summary(event)
+
+
+def _interval_overlap(start: float, end: float, other_start: float, other_end: float) -> float:
+    return max(0.0, min(end, other_end) - max(start, other_start))
+
+
+def _events_overlapping(review_export: ReviewExportData, start: float, end: float) -> list[object]:
+    return [
+        event
+        for event in review_export.events
+        if _interval_overlap(start, end, float(event.start_time_sec), float(event.end_time_sec)) > 0.0
+    ]
+
+
+def _event_window_bounds(event: object, duration_sec: float, *, window_sec: float = _EVENT_WINDOW_SEC) -> tuple[float, float]:
+    duration_sec = max(float(duration_sec), 0.25)
+    if duration_sec <= window_sec:
+        return 0.0, duration_sec
+
+    event_start = _clamp(float(getattr(event, "start_time_sec", 0.0)), 0.0, duration_sec)
+    event_end = _clamp(float(getattr(event, "end_time_sec", event_start)), event_start, duration_sec)
+    event_center = (event_start + event_end) / 2.0
+    start = _clamp(event_center - (window_sec / 2.0), 0.0, max(duration_sec - window_sec, 0.0))
+    return round(start, 3), round(start + window_sec, 3)
+
+
+def _numeric_vector(raw_vector: object) -> list[float] | None:
+    if not isinstance(raw_vector, list) or not raw_vector:
+        return None
+    vector: list[float] = []
+    for value in raw_vector:
+        if not isinstance(value, (int, float)):
+            return None
+        vector.append(float(value))
+    return vector
+
+
+def _load_event_embedding_cache(artifacts_dir: Path, video_id: str) -> _CachedEventEmbeddings:
+    path = Path(artifacts_dir) / video_id / _MODEL_EMBEDDING_CACHE_FILENAME
+    if not path.exists():
+        return _CachedEventEmbeddings(
+            chronos_vectors={},
+            cosmos_vectors={},
+            chronos_model=_CHRONOS_MODEL_NAME,
+            cosmos_model=_COSMOS_MODEL_NAME,
+        )
+
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return _CachedEventEmbeddings(
+            chronos_vectors={},
+            cosmos_vectors={},
+            chronos_model=_CHRONOS_MODEL_NAME,
+            cosmos_model=_COSMOS_MODEL_NAME,
+        )
+    if not isinstance(payload, dict):
+        return _CachedEventEmbeddings(
+            chronos_vectors={},
+            cosmos_vectors={},
+            chronos_model=_CHRONOS_MODEL_NAME,
+            cosmos_model=_COSMOS_MODEL_NAME,
+        )
+
+    chronos_vectors: dict[str, list[float]] = {}
+    cosmos_vectors: dict[str, list[float]] = {}
+    chronos_cache_current = (
+        payload.get("chronos_model") == _CHRONOS_MODEL_NAME
+        and payload.get("chronos_pooling") == _CHRONOS_POOLING
+    )
+    cosmos_cache_current = (
+        payload.get("cosmos_model") == _COSMOS_MODEL_NAME
+        and payload.get("cosmos_frames_per_window") == _COSMOS_FRAMES_PER_WINDOW
+    )
+    events = payload.get("events")
+    if isinstance(events, list):
+        for event_payload in events:
+            if not isinstance(event_payload, dict):
+                continue
+            event_id = event_payload.get("event_id")
+            if not isinstance(event_id, str) or not event_id:
+                continue
+            chronos_vector = _numeric_vector(event_payload.get("chronos_vector"))
+            cosmos_vector = _numeric_vector(event_payload.get("cosmos_vector"))
+            if chronos_cache_current and chronos_vector is not None:
+                chronos_vectors[event_id] = chronos_vector
+            if cosmos_cache_current and cosmos_vector is not None:
+                cosmos_vectors[event_id] = cosmos_vector
+
+    chronos_model = payload.get("chronos_model") if isinstance(payload, dict) else None
+    cosmos_model = payload.get("cosmos_model") if isinstance(payload, dict) else None
+    chronos_label = str(chronos_model or _CHRONOS_MODEL_NAME)
+    if chronos_cache_current:
+        chronos_label = f"{chronos_label} · mean pooling"
+    cosmos_label = str(cosmos_model or _COSMOS_MODEL_NAME)
+    if cosmos_cache_current:
+        cosmos_label = f"{cosmos_label} · {int(payload.get('cosmos_frames_per_window') or _COSMOS_FRAMES_PER_WINDOW)} frames/window"
+    return _CachedEventEmbeddings(
+        chronos_vectors=chronos_vectors,
+        cosmos_vectors=cosmos_vectors,
+        chronos_model=chronos_label,
+        cosmos_model=cosmos_label,
+    )
+
+
+def _zvec_import() -> Any | None:
+    try:
+        import zvec  # type: ignore[import-not-found]
+    except Exception:  # noqa: BLE001
+        return None
+    return zvec
+
+
+def _zvec_database_root(artifacts_dir: Path) -> Path:
+    return Path(artifacts_dir) / _ZVEC_EVENT_DATABASE_DIRNAME
+
+
+def _zvec_manifest_path(artifacts_dir: Path) -> Path:
+    return Path(artifacts_dir) / _ZVEC_EVENT_DATABASE_MANIFEST
+
+
+def _artifact_files_marker(artifacts_dir: Path, filename: str) -> tuple[int, int]:
+    count = 0
+    latest_mtime_ns = 0
+    if not artifacts_dir.exists():
+        return count, latest_mtime_ns
+    for path in artifacts_dir.glob(f"*/{filename}"):
+        try:
+            stat_result = path.stat()
+        except OSError:
+            continue
+        count += 1
+        latest_mtime_ns = max(latest_mtime_ns, stat_result.st_mtime_ns)
+    return count, latest_mtime_ns
+
+
+def _zvec_source_marker(artifacts_dir: Path) -> dict[str, object]:
+    review_export_count, review_export_mtime_ns = _artifact_files_marker(artifacts_dir, "review_export.json")
+    model_cache_count, model_cache_mtime_ns = _artifact_files_marker(artifacts_dir, _MODEL_EMBEDDING_CACHE_FILENAME)
+    return {
+        "database_version": _ZVEC_EVENT_DATABASE_VERSION,
+        "review_export_count": review_export_count,
+        "review_export_mtime_ns": review_export_mtime_ns,
+        "model_cache_count": model_cache_count,
+        "model_cache_mtime_ns": model_cache_mtime_ns,
+        "chronos_model": _CHRONOS_MODEL_NAME,
+        "chronos_pooling": _CHRONOS_POOLING,
+        "cosmos_model": _COSMOS_MODEL_NAME,
+        "cosmos_frames_per_window": _COSMOS_FRAMES_PER_WINDOW,
+        "window_sec": _EVENT_WINDOW_SEC,
+    }
+
+
+def _zvec_manifest_is_current(artifacts_dir: Path) -> bool:
+    manifest_path = _zvec_manifest_path(artifacts_dir)
+    if not manifest_path.exists():
+        return False
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(manifest, dict):
+        return False
+    for key, value in _zvec_source_marker(artifacts_dir).items():
+        if manifest.get(key) != value:
+            return False
+    root = _zvec_database_root(artifacts_dir)
+    return (root / _ZVEC_EVENT_COLLECTION).exists()
+
+
+def _event_document_id(video_id: str, event_id: str) -> str:
+    digest = hashlib.sha1(f"{video_id}:{event_id}".encode("utf-8")).hexdigest()
+    return f"d_{digest}"
+
+
+def _zvec_event_fields(review_export: ReviewExportData, event: object) -> dict[str, object]:
+    start, end = _event_window_bounds(event, float(review_export.video.duration_sec))
+    return {
+        "video_id": str(review_export.video.video_id),
+        "event_id": str(getattr(event, "event_id", "")),
+        "source_filename": str(review_export.video.source_filename),
+        "session_id": str(review_export.video.session_id or ""),
+        "event_type": str(getattr(event, "event_type", "baseline_driving")),
+        "event_confidence": float(getattr(event, "confidence", 0.0)),
+        "event_severity": str(getattr(event, "severity", "low")),
+        "event_summary": str(getattr(event, "summary", "")),
+        "start_time_sec": float(start),
+        "end_time_sec": float(end),
+    }
+
+
+def _zvec_collection_schema(zvec: Any, *, name: str, vector_fields: dict[str, int]) -> Any:
+    return zvec.CollectionSchema(
+        name=name,
+        fields=[
+            zvec.FieldSchema(name="video_id", data_type=zvec.DataType.STRING, index_param=zvec.InvertIndexParam()),
+            zvec.FieldSchema(name="event_id", data_type=zvec.DataType.STRING),
+            zvec.FieldSchema(name="source_filename", data_type=zvec.DataType.STRING),
+            zvec.FieldSchema(name="session_id", data_type=zvec.DataType.STRING, nullable=True),
+            zvec.FieldSchema(name="event_type", data_type=zvec.DataType.STRING, index_param=zvec.InvertIndexParam()),
+            zvec.FieldSchema(name="event_confidence", data_type=zvec.DataType.FLOAT),
+            zvec.FieldSchema(name="event_severity", data_type=zvec.DataType.STRING),
+            zvec.FieldSchema(name="event_summary", data_type=zvec.DataType.STRING),
+            zvec.FieldSchema(name="start_time_sec", data_type=zvec.DataType.FLOAT),
+            zvec.FieldSchema(name="end_time_sec", data_type=zvec.DataType.FLOAT),
+        ],
+        vectors=[
+            zvec.VectorSchema(
+                name=field_name,
+                data_type=zvec.DataType.VECTOR_FP32,
+                dimension=dimension,
+                index_param=zvec.FlatIndexParam(metric_type=zvec.MetricType.COSINE),
+            )
+            for field_name, dimension in vector_fields.items()
+        ],
+    )
+
+
+def _zvec_create_collection(zvec: Any, path: Path, *, name: str, vector_fields: dict[str, int]) -> Any:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return zvec.create_and_open(
+        path=str(path),
+        schema=_zvec_collection_schema(zvec, name=name, vector_fields=vector_fields),
+        option=zvec.CollectionOption(read_only=False, enable_mmap=True),
+    )
+
+
+def _zvec_safe_status_ok(status: object) -> bool:
+    if isinstance(status, dict):
+        return int(status.get("code", 0) or 0) == 0
+    code = getattr(status, "code", 0)
+    try:
+        return int(code or 0) == 0
+    except (TypeError, ValueError):
+        return True
+
+
+def _zvec_upsert_documents(collection: Any, docs: list[Any]) -> None:
+    if not docs:
+        return
+    batch_size = 1024
+    for start in range(0, len(docs), batch_size):
+        result = collection.upsert(docs[start : start + batch_size])
+        statuses = result if isinstance(result, list) else [result]
+        failed = [status for status in statuses if not _zvec_safe_status_ok(status)]
+        if failed:
+            raise RuntimeError(f"Zvec upsert failed for {len(failed)} documents")
+
+
+def build_zvec_event_vector_database(artifacts_dir: Path) -> dict[str, object]:
+    """Build the persistent Zvec event-vector database from per-video embedding caches."""
+    zvec = _zvec_import()
+    if zvec is None:
+        return {
+            "status": "unavailable",
+            "zvec_available": False,
+            "message": "zvec is not installed; install the shared-retrieval dependency to enable the persistent vector database.",
+        }
+
+    artifacts_dir = Path(artifacts_dir)
+    event_docs: list[Any] = []
+    chronos_dim: int | None = None
+    cosmos_dim: int | None = None
+    chronos_available_windows = 0
+    cosmos_available_windows = 0
+
+    for review_export_path in sorted(artifacts_dir.glob("*/review_export.json")):
+        try:
+            review_export = ReviewExportData.model_validate_json(review_export_path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            continue
+        cached_embeddings = _load_event_embedding_cache(artifacts_dir, str(review_export.video.video_id))
+        for event in review_export.events:
+            event_id = str(event.event_id)
+            fields = _zvec_event_fields(review_export, event)
+            doc_id = _event_document_id(str(review_export.video.video_id), event_id)
+            chronos_vector = cached_embeddings.chronos_vectors.get(event_id)
+            cosmos_vector = cached_embeddings.cosmos_vectors.get(event_id)
+            has_valid_chronos = False
+            has_valid_cosmos = False
+            if chronos_vector is not None:
+                chronos_dim = chronos_dim or len(chronos_vector)
+                if len(chronos_vector) == chronos_dim:
+                    chronos_available_windows += 1
+                    has_valid_chronos = True
+            if cosmos_vector is not None:
+                cosmos_dim = cosmos_dim or len(cosmos_vector)
+                if len(cosmos_vector) == cosmos_dim:
+                    cosmos_available_windows += 1
+                    has_valid_cosmos = True
+            if has_valid_chronos and has_valid_cosmos:
+                event_docs.append(
+                    zvec.Doc(
+                        id=doc_id,
+                        vectors={
+                            _ZVEC_CHRONOS_FIELD: chronos_vector,
+                            _ZVEC_COSMOS_FIELD: cosmos_vector,
+                        },
+                        fields=fields,
+                    )
+                )
+
+    chronos_dim = chronos_dim or 1
+    cosmos_dim = cosmos_dim or 1
+    root = _zvec_database_root(artifacts_dir)
+    if root.exists():
+        shutil.rmtree(root)
+    manifest_path = _zvec_manifest_path(artifacts_dir)
+    if manifest_path.exists():
+        manifest_path.unlink()
+
+    event_collection = _zvec_create_collection(
+        zvec,
+        root / _ZVEC_EVENT_COLLECTION,
+        name="event_vector_windows",
+        vector_fields={_ZVEC_CHRONOS_FIELD: chronos_dim, _ZVEC_COSMOS_FIELD: cosmos_dim},
+    )
+
+    _zvec_upsert_documents(event_collection, event_docs)
+    event_collection.optimize()
+
+    manifest = {
+        **_zvec_source_marker(artifacts_dir),
+        "zvec_available": True,
+        "event_documents": len(event_docs),
+        "chronos_documents": len(event_docs),
+        "cosmos_documents": len(event_docs),
+        "multi_vector_documents": len(event_docs),
+        "chronos_available_windows": chronos_available_windows,
+        "cosmos_available_windows": cosmos_available_windows,
+        "unindexed_cosmos_only_windows": max(cosmos_available_windows - len(event_docs), 0),
+        "chronos_dimension": chronos_dim,
+        "cosmos_dimension": cosmos_dim,
+    }
+    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
+    return {"status": "completed", **manifest}
+
+
+def _zvec_open_event_collection(artifacts_dir: Path) -> Any | None:
+    zvec = _zvec_import()
+    if zvec is None or not _zvec_manifest_is_current(artifacts_dir):
+        return None
+    try:
+        return zvec.open(
+            path=str(_zvec_database_root(artifacts_dir) / _ZVEC_EVENT_COLLECTION),
+            option=zvec.CollectionOption(read_only=True, enable_mmap=True),
+        )
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _zvec_doc_fields(doc: object) -> dict[str, object]:
+    if isinstance(doc, dict):
+        fields = doc.get("fields")
+    else:
+        fields = getattr(doc, "fields", None)
+    return fields if isinstance(fields, dict) else {}
+
+
+def _zvec_doc_score(doc: object) -> float:
+    if isinstance(doc, dict):
+        score = doc.get("score", 0.0)
+    else:
+        score = getattr(doc, "score", 0.0)
+    try:
+        return float(score)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _zvec_result_matches(
+    session: Session,
+    *,
+    docs: list[object],
+    target_video_id: str,
+    response_point_type: str,
+    embedding_model: str,
+    limit: int,
+    cosine_distance_score: bool = False,
+) -> list[SimilarVideoMatch]:
+    videos = {
+        video.video_id: video
+        for video in session.scalars(select(Video).where(Video.status == "completed")).all()
+    }
+
+    selected_matches: list[SimilarVideoMatch] = []
+    selected_video_ids: set[str] = set()
+    for doc in docs:
+        fields = _zvec_doc_fields(doc)
+        candidate_video_id = str(fields.get("video_id") or "")
+        candidate_event_id = str(fields.get("event_id") or "")
+        if not candidate_video_id or not candidate_event_id:
+            continue
+        if candidate_video_id == target_video_id or candidate_video_id in selected_video_ids:
+            continue
+
+        video = videos.get(candidate_video_id)
+        if video is None:
+            continue
+        source_filename = str(fields.get("source_filename") or video.source_filename)
+        start = float(fields.get("start_time_sec") or 0.0)
+        end = float(fields.get("end_time_sec") or start)
+        event_type = str(fields.get("event_type") or "baseline_driving")
+        event_summary = str(fields.get("event_summary") or "")
+        event_severity = str(fields.get("event_severity") or "low")
+        if event_severity not in _SEVERITY_WEIGHTS:
+            event_severity = "low"
+        confidence = float(fields.get("event_confidence") or 0.0)
+        score = _zvec_doc_score(doc)
+        if cosine_distance_score:
+            score = 1.0 - score
+        metadata = video.metadata_json or {}
+        selected_video_ids.add(candidate_video_id)
+        selected_matches.append(
+            SimilarVideoMatch(
+                point_id=f"{'event' if response_point_type == 'event' else 'time'}:{candidate_event_id}",
+                point_type=response_point_type,  # type: ignore[arg-type]
+                video_id=candidate_video_id,
+                source_filename=source_filename,
+                session_id=video.session_id,
+                event_id=candidate_event_id,
+                event_type=event_type,
+                event_confidence=confidence,
+                event_severity=event_severity,  # type: ignore[arg-type]
+                event_summary=event_summary,
+                start_time_sec=round(start, 3),
+                end_time_sec=round(end, 3),
+                embedding_model=embedding_model,
+                similarity=round(score, 6),
+                all_tags=list(video.all_tags or []),
+                major_events=[
+                    MajorEventSummary(
+                        event_id=candidate_event_id,
+                        event_type=event_type,
+                        severity=event_severity,  # type: ignore[arg-type]
+                        confidence=confidence,
+                        difficulty_rank=_difficulty_rank_from_severity(event_severity),
+                        start_time_sec=round(start, 3),
+                        end_time_sec=round(end, 3),
+                        summary=event_summary,
+                    )
+                ],
+                has_thumbnail_asset="first_frame_thumbnail_filename" in metadata,
+            )
+        )
+        if len(selected_matches) >= limit:
+            break
+    return selected_matches
+
+
+def _query_zvec_event_windows(
+    session: Session,
+    *,
+    video_id: str,
+    event_id: str,
+    point_type: str,
+    artifacts_dir: Path,
+    limit: int,
+) -> list[SimilarVideoMatch] | None:
+    match_limit = max(limit, 0)
+    if match_limit <= 0:
+        return []
+
+    target_cache = _load_event_embedding_cache(Path(artifacts_dir), video_id)
+    candidate_topk = max(match_limit * 12, 64)
+    try:
+        if point_type == "event":
+            target_vector = target_cache.cosmos_vectors.get(event_id)
+            collection = _zvec_open_event_collection(Path(artifacts_dir))
+            if target_vector is None or collection is None:
+                return None
+            zvec = _zvec_import()
+            if zvec is None:
+                return None
+            docs = collection.query(
+                zvec.VectorQuery(field_name=_ZVEC_COSMOS_FIELD, vector=target_vector),
+                topk=candidate_topk,
+                output_fields=_ZVEC_OUTPUT_FIELDS,
+            )
+            return _zvec_result_matches(
+                session,
+                docs=list(docs),
+                target_video_id=video_id,
+                response_point_type="event",
+                embedding_model=f"{_COSMOS_MODEL_NAME} · {_COSMOS_FRAMES_PER_WINDOW} frames/window · zvec",
+                limit=match_limit,
+                cosine_distance_score=True,
+            )
+        if point_type == "time_series":
+            target_vector = target_cache.chronos_vectors.get(event_id)
+            collection = _zvec_open_event_collection(Path(artifacts_dir))
+            if target_vector is None or collection is None:
+                return None
+            zvec = _zvec_import()
+            if zvec is None:
+                return None
+            docs = collection.query(
+                zvec.VectorQuery(field_name=_ZVEC_CHRONOS_FIELD, vector=target_vector),
+                topk=candidate_topk,
+                output_fields=_ZVEC_OUTPUT_FIELDS,
+            )
+            return _zvec_result_matches(
+                session,
+                docs=list(docs),
+                target_video_id=video_id,
+                response_point_type="time_series",
+                embedding_model=f"{_CHRONOS_MODEL_NAME} · mean pooling · zvec",
+                limit=match_limit,
+                cosine_distance_score=True,
+            )
+        if point_type == "multi_vector":
+            chronos_vector = target_cache.chronos_vectors.get(event_id)
+            cosmos_vector = target_cache.cosmos_vectors.get(event_id)
+            collection = _zvec_open_event_collection(Path(artifacts_dir))
+            if chronos_vector is None or cosmos_vector is None or collection is None:
+                return None
+            zvec = _zvec_import()
+            if zvec is None:
+                return None
+            docs = collection.query(
+                topk=candidate_topk,
+                vectors=[
+                    zvec.VectorQuery(field_name=_ZVEC_CHRONOS_FIELD, vector=chronos_vector),
+                    zvec.VectorQuery(field_name=_ZVEC_COSMOS_FIELD, vector=cosmos_vector),
+                ],
+                reranker=zvec.RrfReRanker(topn=candidate_topk),
+                output_fields=_ZVEC_OUTPUT_FIELDS,
+            )
+            return _zvec_result_matches(
+                session,
+                docs=list(docs),
+                target_video_id=video_id,
+                response_point_type="event",
+                embedding_model="Chronos + Cosmos · RRF · zvec",
+                limit=match_limit,
+            )
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+def _top_event_types_for_interval(review_export: ReviewExportData, start: float, end: float) -> list[str]:
+    interval_duration = max(end - start, 1e-6)
+    scores = Counter[str]()
+    for event in _events_overlapping(review_export, start, end):
+        overlap = _interval_overlap(start, end, float(event.start_time_sec), float(event.end_time_sec))
+        scores[event.event_type] += _safe_ratio(overlap, interval_duration) * (
+            0.5 + 0.3 * _severity_score(event.severity) + 0.2 * float(event.confidence)
+        )
+    return [event_type for event_type, score in scores.most_common(3) if score > 0.0]
+
+
+def _align_visualization_vector_space(raw_points: list[_RawVisualizationPoint]) -> None:
+    vector_lengths = {len(raw.vector) for raw in raw_points}
+    if len(vector_lengths) <= 1:
+        return
+
+    max_length = max(vector_lengths)
+    for raw in raw_points:
+        if len(raw.vector) < max_length:
+            raw.vector = raw.vector + [0.0] * (max_length - len(raw.vector))
+
+
+def _project_raw_visualization_points(
+    raw_points: list[_RawVisualizationPoint],
+    *,
+    label_suffix: str,
+) -> list[EmbeddingVisualizationPoint]:
+    if not raw_points:
+        return []
+
+    _align_visualization_vector_space(raw_points)
+    matrix = np.asarray([raw.vector for raw in raw_points], dtype=np.float32)
+    standardized = _standardize_matrix(matrix)
+    reduced = _reduce_matrix_for_visualization(standardized)
+    coordinates = _compute_dynamic_projection(reduced)
+
+    points: list[EmbeddingVisualizationPoint] = []
+    for raw, (x, y) in zip(raw_points, coordinates, strict=False):
+        raw.point.x = round(float(x), 6)
+        raw.point.y = round(float(y), 6)
+        points.append(raw.point)
+
+    _assign_primary_event_clusters(points, label_suffix=label_suffix)
+    return points
+
+
+def _build_event_visualization_points(
+    rows: list[tuple[VideoEmbedding, Video]],
+    *,
+    artifacts_dir: Path | None,
+) -> list[EmbeddingVisualizationPoint]:
+    if artifacts_dir is None:
+        return []
+
+    raw_points: list[_RawVisualizationPoint] = []
+    for _, video in rows:
+        review_export_path = Path(artifacts_dir) / video.video_id / "review_export.json"
+        if not review_export_path.exists():
+            continue
+        try:
+            review_export = ReviewExportData.model_validate_json(review_export_path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            continue
+
+        cached_embeddings = _load_event_embedding_cache(Path(artifacts_dir), video.video_id)
+        metadata = video.metadata_json or {}
+        for event in review_export.events:
+            start, end = _event_window_bounds(event, float(review_export.video.duration_sec))
+            major_event = _major_summary_for_event(review_export, event)
+            cached_vector = cached_embeddings.cosmos_vectors.get(event.event_id)
+            if cached_vector is None or event.event_id not in cached_embeddings.chronos_vectors:
+                continue
+            raw_points.append(
+                _RawVisualizationPoint(
+                    point=EmbeddingVisualizationPoint(
+                        point_id=f"event:{event.event_id}",
+                        point_type="event",
+                        embedding_model=cached_embeddings.cosmos_model,
+                        video_id=video.video_id,
+                        source_filename=video.source_filename,
+                        session_id=video.session_id,
+                        event_id=event.event_id,
+                        event_type=event.event_type,
+                        event_confidence=float(event.confidence),
+                        event_severity=event.severity,
+                        event_summary=event.summary,
+                        start_time_sec=start,
+                        end_time_sec=end,
+                        x=0.0,
+                        y=0.0,
+                        all_tags=list(video.all_tags or []),
+                        dominant_event_types=[event.event_type],
+                        major_events=[major_event],
+                        has_thumbnail_asset="first_frame_thumbnail_filename" in metadata,
+                    ),
+                    vector=cached_vector,
+                )
+            )
+
+    return _project_raw_visualization_points(raw_points, label_suffix="Cosmos Video")
+
+
+def _build_time_series_visualization_points(
+    rows: list[tuple[VideoEmbedding, Video]],
+    *,
+    artifacts_dir: Path | None,
+) -> list[EmbeddingVisualizationPoint]:
+    if artifacts_dir is None:
+        return []
+
+    raw_points: list[_RawVisualizationPoint] = []
+    for _, video in rows:
+        review_export_path = Path(artifacts_dir) / video.video_id / "review_export.json"
+        if not review_export_path.exists():
+            continue
+        try:
+            review_export = ReviewExportData.model_validate_json(review_export_path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            continue
+
+        cached_embeddings = _load_event_embedding_cache(Path(artifacts_dir), video.video_id)
+        metadata = video.metadata_json or {}
+        for event_index, event in enumerate(review_export.events):
+            start, end = _event_window_bounds(event, float(review_export.video.duration_sec))
+            dominant_event_types = _top_event_types_for_interval(review_export, start, end)
+            if not dominant_event_types:
+                dominant_event_types = [event.event_type]
+            overlapping_events = _events_overlapping(review_export, start, end)
+            major_events = [_major_summary_for_event(review_export, event) for event in overlapping_events[:3]]
+            if not major_events:
+                major_events = [_major_summary_for_event(review_export, event)]
+            cached_vector = cached_embeddings.chronos_vectors.get(event.event_id)
+            if cached_vector is None or event.event_id not in cached_embeddings.cosmos_vectors:
+                continue
+            raw_points.append(
+                _RawVisualizationPoint(
+                    point=EmbeddingVisualizationPoint(
+                        point_id=f"time:{event.event_id}",
+                        point_type="time_series",
+                        embedding_model=cached_embeddings.chronos_model,
+                        video_id=video.video_id,
+                        source_filename=video.source_filename,
+                        session_id=video.session_id,
+                        event_id=event.event_id,
+                        event_type=dominant_event_types[0],
+                        event_confidence=float(event.confidence),
+                        event_severity=event.severity,
+                        event_summary=event.summary,
+                        start_time_sec=round(start, 3),
+                        end_time_sec=round(end, 3),
+                        time_bucket_index=event_index,
+                        x=0.0,
+                        y=0.0,
+                        all_tags=list(video.all_tags or []),
+                        dominant_event_types=dominant_event_types,
+                        major_events=major_events,
+                        has_thumbnail_asset="first_frame_thumbnail_filename" in metadata,
+                    ),
+                    vector=cached_vector,
+                )
+            )
+
+    return _project_raw_visualization_points(raw_points, label_suffix="Chronos")
+
+
 def build_visualization_response(
     session: Session,
     *,
+    artifacts_dir: Path | None = None,
     embedding_version: str = EMBEDDING_VERSION,
 ) -> EmbeddingVisualizationResponse:
     rows = session.execute(
@@ -744,12 +1561,21 @@ def build_visualization_response(
         .where(VideoEmbedding.embedding_version == embedding_version)
         .order_by(Video.source_filename.asc(), Video.video_id.asc())
     ).all()
+    if artifacts_dir is not None:
+        rows = [
+            (embedding, video)
+            for embedding, video in rows
+            if (Path(artifacts_dir) / video.video_id / "review_export.json").exists()
+        ]
 
-    points: list[EmbeddingVisualizationPoint] = []
+    video_points: list[EmbeddingVisualizationPoint] = []
     for embedding, video in rows:
         metadata = embedding.metadata_json or {}
-        points.append(
+        video_points.append(
             EmbeddingVisualizationPoint(
+                point_id=f"video:{video.video_id}",
+                point_type="video",
+                embedding_model=embedding_version,
                 video_id=video.video_id,
                 source_filename=video.source_filename,
                 session_id=video.session_id,
@@ -764,11 +1590,25 @@ def build_visualization_response(
             )
         )
 
+    video_labels = _build_visualization_labels(video_points)
+    event_points = _build_event_visualization_points(rows, artifacts_dir=artifacts_dir)
+    event_labels = _build_visualization_labels(event_points)
+    time_series_points = _build_time_series_visualization_points(rows, artifacts_dir=artifacts_dir)
+    time_series_labels = _build_visualization_labels(time_series_points)
+    default_points = event_points or video_points
+    default_labels = event_labels if event_points else video_labels
+
     return EmbeddingVisualizationResponse(
         embedding_version=embedding_version,
-        total_videos=len(points),
-        points=points,
-        labels=_build_visualization_labels(points),
+        total_videos=len(video_points),
+        points=default_points,
+        labels=default_labels,
+        video_points=video_points,
+        video_labels=video_labels,
+        event_points=event_points,
+        event_labels=event_labels,
+        time_series_points=time_series_points,
+        time_series_labels=time_series_labels,
     )
 
 
@@ -817,3 +1657,141 @@ def find_similar_videos(
             )
         )
     return matches
+
+
+def _normalized_similarity_vector(vector: list[float]) -> np.ndarray | None:
+    values = np.asarray(vector, dtype=np.float32)
+    norm = float(np.linalg.norm(values))
+    if values.size == 0 or norm <= 0.0 or not np.isfinite(norm):
+        return None
+    return values / norm
+
+
+def find_similar_event_windows(
+    session: Session,
+    *,
+    video_id: str,
+    event_id: str,
+    point_type: str,
+    artifacts_dir: Path,
+    limit: int = 8,
+) -> list[SimilarVideoMatch]:
+    if point_type not in {"event", "time_series", "multi_vector"}:
+        return []
+
+    target_cache = _load_event_embedding_cache(Path(artifacts_dir), video_id)
+    target_chronos_vector = target_cache.chronos_vectors.get(event_id)
+    target_cosmos_vector = target_cache.cosmos_vectors.get(event_id)
+    if target_chronos_vector is None or target_cosmos_vector is None:
+        return []
+
+    zvec_matches = _query_zvec_event_windows(
+        session,
+        video_id=video_id,
+        event_id=event_id,
+        point_type=point_type,
+        artifacts_dir=Path(artifacts_dir),
+        limit=limit,
+    )
+    if zvec_matches is not None:
+        return zvec_matches
+    if point_type == "multi_vector":
+        return []
+
+    target_vector = target_cosmos_vector if point_type == "event" else target_chronos_vector
+
+    target = _normalized_similarity_vector(target_vector)
+    if target is None:
+        return []
+
+    videos = session.scalars(
+        select(Video).where(Video.status == "completed").order_by(Video.source_filename.asc(), Video.video_id.asc())
+    ).all()
+
+    scored_matches: list[tuple[float, str, float, float, SimilarVideoMatch]] = []
+    for video in videos:
+        if video.video_id == video_id:
+            continue
+
+        review_export_path = Path(artifacts_dir) / video.video_id / "review_export.json"
+        if not review_export_path.exists():
+            continue
+        try:
+            review_export = ReviewExportData.model_validate_json(review_export_path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            continue
+
+        cached_embeddings = _load_event_embedding_cache(Path(artifacts_dir), video.video_id)
+        vectors = cached_embeddings.cosmos_vectors if point_type == "event" else cached_embeddings.chronos_vectors
+        embedding_model = cached_embeddings.cosmos_model if point_type == "event" else cached_embeddings.chronos_model
+        metadata = video.metadata_json or {}
+        for event_index, event in enumerate(review_export.events):
+            cached_vector = vectors.get(event.event_id)
+            if (
+                cached_vector is None
+                or event.event_id not in cached_embeddings.chronos_vectors
+                or event.event_id not in cached_embeddings.cosmos_vectors
+            ):
+                continue
+            candidate = _normalized_similarity_vector(cached_vector)
+            if candidate is None or candidate.shape != target.shape:
+                continue
+
+            start, end = _event_window_bounds(event, float(review_export.video.duration_sec))
+            if point_type == "event":
+                event_type = event.event_type
+                major_events = [_major_summary_for_event(review_export, event)]
+                point_id = f"event:{event.event_id}"
+            else:
+                dominant_event_types = _top_event_types_for_interval(review_export, start, end)
+                event_type = dominant_event_types[0] if dominant_event_types else event.event_type
+                overlapping_events = _events_overlapping(review_export, start, end)
+                major_events = [_major_summary_for_event(review_export, item) for item in overlapping_events[:3]]
+                if not major_events:
+                    major_events = [_major_summary_for_event(review_export, event)]
+                point_id = f"time:{event.event_id}"
+
+            similarity = float(np.dot(target, candidate))
+            scored_matches.append(
+                (
+                    similarity,
+                    video.source_filename,
+                    start,
+                    end,
+                    SimilarVideoMatch(
+                        point_id=point_id,
+                        point_type=point_type,  # type: ignore[arg-type]
+                        video_id=video.video_id,
+                        source_filename=video.source_filename,
+                        session_id=video.session_id,
+                        event_id=event.event_id,
+                        event_type=event_type,
+                        event_confidence=float(event.confidence),
+                        event_severity=event.severity,
+                        event_summary=event.summary,
+                        start_time_sec=round(start, 3),
+                        end_time_sec=round(end, 3),
+                        embedding_model=embedding_model,
+                        similarity=round(similarity, 6),
+                        all_tags=list(video.all_tags or []),
+                        major_events=major_events,
+                        has_thumbnail_asset="first_frame_thumbnail_filename" in metadata,
+                    ),
+                )
+            )
+
+    match_limit = max(limit, 0)
+    if match_limit <= 0:
+        return []
+
+    scored_matches.sort(key=lambda item: (-item[0], item[1], item[2], item[4].video_id))
+    selected_matches: list[SimilarVideoMatch] = []
+    selected_video_ids: set[str] = set()
+    for _, _, _, _, match in scored_matches:
+        if match.video_id in selected_video_ids:
+            continue
+        selected_video_ids.add(match.video_id)
+        selected_matches.append(match)
+        if len(selected_matches) >= match_limit:
+            break
+    return selected_matches

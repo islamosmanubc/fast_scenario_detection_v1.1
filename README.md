@@ -99,6 +99,30 @@ Worker defaults:
 - `pnpm run ...` loads `.env`, so local worker concurrency can be changed there.
 - To opt into parallel processing, set `CELERY_WORKER_FORCE_SOLO=false` and `CELERY_WORKER_CONCURRENCY=<n>` in `.env`. Keep `OBJECT_DETECTOR_BATCH_SIZE` small when using GPU concurrency.
 
+Visualization embeddings:
+- The visualization page shows Chronos time-series event windows, Cosmos Embed1 video event windows, and the original full-video scenario summaries.
+- Chronos/Cosmos points use fixed 8-second windows centered on each detected event.
+- Chronos vectors use mean pooling across variates and tokens, followed by L2 normalization.
+- The API reads per-video caches from `data/artifacts/<video_id>/event_model_embeddings.json`. Event-level tabs only show event windows where both Chronos and Cosmos vectors are available; Cosmos-only or Chronos-only windows are discarded instead of padded with fallback vectors.
+- After the per-video caches are built, the worker also materializes a persistent Zvec database under `data/artifacts/.zvec_event_vectors/` with one `events` collection containing both `chronos_dense` and `cosmos_dense` vector fields. Single-vector search changes the queried field; joint search sends both vector queries through `RrfReRanker`. The manifest lives at `data/artifacts/.zvec_event_vectors_manifest.json`.
+- Nearest event-window queries prefer Zvec when the manifest matches the current cache files. If Zvec is not installed or the persistent collection is stale, the API falls back to the JSON-cache scan.
+- The API caches the assembled visualization response in memory and in `data/artifacts/.embedding_visualization_response.json`, then refreshes it when video embeddings, review exports, or event model caches change.
+- Use the Build button on the Visualization page to queue the worker-side vector database build.
+- `EVENT_EMBEDDING_COSMOS_BATCH_SIZE=4` and `EVENT_EMBEDDING_CHRONOS_BATCH_SIZE=64` control the Web-triggered build. Lower Cosmos to `2` or `1` if the GPU runs out of memory.
+- Windows that cannot be embedded because of missing SEI samples, missing source video, or broken frames are marked unavailable instead of receiving fallback vectors. The Visualization page shows `Retry Unavailable` when only unavailable windows remain, or you can run with `--retry-unavailable` from the terminal.
+- Architecture details live in `docs/architecture/event-vector-retrieval.md`; build and troubleshooting steps live in `docs/runbooks/event-vector-database.md`.
+- The same build can be run from the terminal in an environment with `chronos-forecasting`, `transformers`, `decord`, and `torch`:
+
+```bash
+uv run --project apps/worker python scripts/retrieval/build_event_model_embeddings.py --artifacts-dir data/artifacts --cosmos-batch-size 4 --skip-existing
+```
+
+To test one processed video first:
+
+```bash
+uv run --project apps/worker python scripts/retrieval/build_event_model_embeddings.py --artifacts-dir data/artifacts --video-id <video_id> --cosmos-batch-size 4
+```
+
 ## Docker App Stack
 For a Linux-friendly full stack that runs API, worker, and web in containers:
 

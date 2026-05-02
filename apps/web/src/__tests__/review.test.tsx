@@ -3,6 +3,7 @@ import ReviewPage from "../app/review/[videoId]/page";
 
 const mockPush = vi.fn();
 const mockFetchSimilarVideos = vi.fn();
+const mockFetchSimilarEventWindows = vi.fn();
 
 vi.mock("next/navigation", () => ({
   useParams: () => ({ videoId: "vid-1" }),
@@ -127,6 +128,7 @@ vi.mock("@/lib/api-client", () => ({
     ],
   })),
   fetchSimilarVideos: (...args: unknown[]) => mockFetchSimilarVideos(...args),
+  fetchSimilarEventWindows: (...args: unknown[]) => mockFetchSimilarEventWindows(...args),
   videoAssetUrl: vi.fn(() => "http://localhost:8000/api/videos/vid-1/asset"),
   videoThumbnailUrl: vi.fn((videoId: string) => `http://localhost:8000/api/videos/${videoId}/thumbnail`),
 }));
@@ -135,6 +137,7 @@ describe("ReviewPage", () => {
   beforeEach(() => {
     mockPush.mockReset();
     mockFetchSimilarVideos.mockReset();
+    mockFetchSimilarEventWindows.mockReset();
     mockFetchSimilarVideos.mockResolvedValue([
       {
         video_id: "vid-2",
@@ -155,6 +158,31 @@ describe("ReviewPage", () => {
           },
         ],
         has_thumbnail_asset: true,
+      },
+    ]);
+	    mockFetchSimilarEventWindows.mockResolvedValue([
+	      {
+	        video_id: "vid-3",
+	        source_filename: "joint-neighbor.mp4",
+	        session_id: "session-1",
+	        embedding_model: "Chronos + Cosmos · RRF · zvec",
+	        similarity: 0.67,
+	        start_time_sec: 0.5,
+	        end_time_sec: 1.0,
+	        all_tags: ["harsh_turn"],
+        major_events: [
+          {
+            event_id: "neighbor-event-2",
+            event_type: "harsh_turn",
+            severity: "medium",
+            confidence: 0.88,
+            difficulty_rank: 1,
+            start_time_sec: 0.5,
+            end_time_sec: 1.0,
+            summary: "Joint neighbor event",
+          },
+        ],
+        has_thumbnail_asset: false,
       },
     ]);
   });
@@ -190,10 +218,31 @@ describe("ReviewPage", () => {
     await waitFor(() => {
       expect(screen.getByText("neighbor.mp4")).toBeInTheDocument();
     });
-    expect(screen.getByText(/Similarity: 0.93/)).toBeInTheDocument();
-    expect(screen.getByText("Neighbor harsh turn event")).toBeInTheDocument();
+	    expect(mockFetchSimilarVideos).toHaveBeenCalledWith("vid-1", 8);
+	    expect(screen.getByText(/Similarity: 0.93/)).toBeInTheDocument();
+	    expect(screen.getByText("0.40s - 0.90s")).toBeInTheDocument();
+	    expect(screen.getByText("Neighbor harsh turn event")).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: /neighbor\.mp4/i }));
-    expect(mockPush).toHaveBeenCalledWith("/review/vid-2");
+    fireEvent.click(screen.getByRole("button", { name: "Joint" }));
+    fireEvent.click(screen.getByRole("button", { name: "Retrieve Similar Videos" }));
+
+    await waitFor(() => {
+      expect(screen.getByText("joint-neighbor.mp4")).toBeInTheDocument();
+    });
+    expect(mockFetchSimilarEventWindows).toHaveBeenCalledWith(
+      {
+        video_id: "vid-1",
+        event_id: "event-1",
+        point_type: "multi_vector",
+      },
+      8,
+    );
+	    expect(screen.getByText("Similar Event Windows By Joint Search")).toBeInTheDocument();
+	    expect(screen.getByText("Matched window: 0.50s - 1.00s")).toBeInTheDocument();
+	    expect(screen.getByText(/RRF score: 0.6700/)).toBeInTheDocument();
+	    expect(screen.getByText("Joint neighbor event")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /joint-neighbor\.mp4/i }));
+    expect(mockPush).toHaveBeenCalledWith("/review/vid-3");
   });
 });
