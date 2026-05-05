@@ -65,6 +65,7 @@ class Yolo26DetectorConfig:
     confidence_threshold: float = 0.3
     input_width: int = 640
     input_height: int = 480
+    batch_size: int = 8
 
 
 def compute_sample_interval_frames(source_fps: float, target_fps: float) -> int:
@@ -189,7 +190,9 @@ class Yolo26Detector:
         device, use_fp16 = self._resolve_runtime_settings()
         model = self._get_model()
         images = [frame.image for frame in sampled_video.frames]
-        batch_size = len(images)
+        if self._config.batch_size <= 0:
+            raise ValueError("YOLO batch size must be greater than zero")
+        batch_size = min(self._config.batch_size, len(images))
 
         try:
             import torch
@@ -199,16 +202,23 @@ class Yolo26Detector:
             torch = None
 
         inference_start = time.perf_counter()
-        results = model.predict(  # type: ignore[call-arg]
-            source=images,
-            conf=self._config.confidence_threshold,
-            imgsz=(self._config.input_height, self._config.input_width),
-            device=device,
-            half=use_fp16,
-            batch=batch_size,
-            stream=False,
-            verbose=False,
-        )
+        results = []
+        for start_index in range(0, len(images), batch_size):
+            image_batch = images[start_index : start_index + batch_size]
+            results.extend(
+                list(
+                    model.predict(  # type: ignore[call-arg]
+                        source=image_batch,
+                        conf=self._config.confidence_threshold,
+                        imgsz=(self._config.input_height, self._config.input_width),
+                        device=device,
+                        half=use_fp16,
+                        batch=len(image_batch),
+                        stream=False,
+                        verbose=False,
+                    )
+                )
+            )
         if torch is not None:
             torch.cuda.synchronize()
         inference_sec = time.perf_counter() - inference_start

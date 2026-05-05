@@ -1,6 +1,7 @@
 import type {
   EmbeddingIndexBuildResponse,
   EmbeddingVisualizationResponse,
+  EventModelEmbeddingBuildStatus,
   EventRecord,
   ImportReviewResponse,
   Job,
@@ -116,11 +117,47 @@ export async function fetchEmbeddingVisualization(): Promise<EmbeddingVisualizat
   return parseJsonOrThrow<EmbeddingVisualizationResponse>(response, "Embedding visualization fetch");
 }
 
+export async function fetchEventModelEmbeddingBuildStatus(): Promise<EventModelEmbeddingBuildStatus> {
+  const response = await fetch(`${API_BASE_URL}/retrieval/event-model-embeddings/status`, { cache: "no-store" });
+  return parseJsonOrThrow<EventModelEmbeddingBuildStatus>(response, "Event vector database status fetch");
+}
+
+export async function startEventModelEmbeddingBuild(options?: {
+  retryUnavailable?: boolean;
+}): Promise<EventModelEmbeddingBuildStatus> {
+  const response = await fetch(`${API_BASE_URL}/retrieval/event-model-embeddings/build`, {
+    method: "POST",
+    headers: options?.retryUnavailable ? { "Content-Type": "application/json" } : undefined,
+    body: options?.retryUnavailable ? JSON.stringify({ retry_unavailable: true }) : undefined,
+  });
+  return parseJsonOrThrow<EventModelEmbeddingBuildStatus>(response, "Event vector database build");
+}
+
 export async function fetchSimilarVideos(videoId: string, limit = 8): Promise<SimilarVideoMatch[]> {
   const response = await fetch(`${API_BASE_URL}/retrieval/videos/${videoId}/neighbors?limit=${limit}`, {
     cache: "no-store",
   });
   return parseJsonOrThrow<SimilarVideoMatch[]>(response, "Similar videos fetch");
+}
+
+export async function fetchSimilarEventWindows(
+  point: {
+    video_id: string;
+    event_id?: string | null;
+    point_type: "event" | "time_series" | "multi_vector";
+  },
+  limit = 8,
+): Promise<SimilarVideoMatch[]> {
+  const params = new URLSearchParams({
+    video_id: point.video_id,
+    event_id: point.event_id ?? "",
+    point_type: point.point_type,
+    limit: String(limit),
+  });
+  const response = await fetch(`${API_BASE_URL}/retrieval/event-neighbors?${params.toString()}`, {
+    cache: "no-store",
+  });
+  return parseJsonOrThrow<SimilarVideoMatch[]>(response, "Similar event windows fetch");
 }
 
 export async function rebuildEmbeddingIndex(): Promise<EmbeddingIndexBuildResponse> {

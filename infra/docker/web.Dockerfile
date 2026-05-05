@@ -24,4 +24,4 @@ RUN pnpm --filter @fast-scenario/web build
 
 EXPOSE 3000
 
-CMD ["pnpm", "--filter", "@fast-scenario/web", "start", "--", "--hostname", "0.0.0.0", "--port", "3000"]
+CMD ["pnpm", "--dir", "apps/web", "exec", "next", "start", "--hostname", "0.0.0.0", "--port", "3000"]

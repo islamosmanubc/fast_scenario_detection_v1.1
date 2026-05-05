@@ -6,6 +6,7 @@ import { useParams, useRouter } from "next/navigation";
 
 import { PageShell } from "@/components/page-shell";
 import {
+  fetchSimilarEventWindows,
   fetchSimilarVideos,
   fetchVideo,
   fetchVideoEvents,
@@ -82,8 +83,52 @@ type ScoredDetection = {
   index: number;
 };
 
+type RetrievalMode = "full_video" | "time_series" | "event_video" | "joint";
+
+const RETRIEVAL_MODES: Array<{ id: RetrievalMode; label: string }> = [
+  { id: "full_video", label: "Full Video" },
+  { id: "time_series", label: "Time Series" },
+  { id: "event_video", label: "Video Window" },
+  { id: "joint", label: "Joint" },
+];
+
+const EVENT_RETRIEVAL_POINT_TYPES: Record<Exclude<RetrievalMode, "full_video">, "time_series" | "event" | "multi_vector"> = {
+  time_series: "time_series",
+  event_video: "event",
+  joint: "multi_vector",
+};
+
+const RETRIEVAL_MODE_TITLES: Record<RetrievalMode, string> = {
+  full_video: "Similar Videos",
+  time_series: "Similar Event Windows By Time Series",
+  event_video: "Similar Event Windows By Video",
+  joint: "Similar Event Windows By Joint Search",
+};
+
 function formatSeconds(value: number): string {
   return `${value.toFixed(2)}s`;
+}
+
+function isRrfMatch(match: SimilarVideoMatch): boolean {
+  return Boolean(match.embedding_model?.includes("RRF"));
+}
+
+function matchScoreLabel(match: SimilarVideoMatch): string {
+  return isRrfMatch(match) ? "RRF score" : "Similarity";
+}
+
+function formatMatchScore(match: SimilarVideoMatch): string {
+  return isRrfMatch(match) ? match.similarity.toFixed(4) : match.similarity.toFixed(2);
+}
+
+function formatOptionalTimeRange(start?: number | null, end?: number | null): string | null {
+  if (start === undefined || start === null) {
+    return null;
+  }
+  if (end === undefined || end === null) {
+    return formatSeconds(start);
+  }
+  return `${formatSeconds(start)} - ${formatSeconds(end)}`;
 }
 
 function formatSpeed(valueMps: number | null | undefined): string {
@@ -193,6 +238,9 @@ export default function ReviewPage() {
   const [similarVideosLoading, setSimilarVideosLoading] = useState(false);
   const [similarVideosError, setSimilarVideosError] = useState<string | null>(null);
   const [hasFetchedSimilarVideos, setHasFetchedSimilarVideos] = useState(false);
+  const [retrievalMode, setRetrievalMode] = useState<RetrievalMode>("full_video");
+  const [lastRetrievalMode, setLastRetrievalMode] = useState<RetrievalMode>("full_video");
+  const [lastRetrievalEvent, setLastRetrievalEvent] = useState<EventRecord | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [currentTimeSec, setCurrentTimeSec] = useState(0);
   const [videoDurationSec, setVideoDurationSec] = useState(0);
@@ -360,6 +408,33 @@ export default function ReviewPage() {
     );
   }, [scoredDetections]);
 
+  const retrievalAnchorEvent = useMemo(() => {
+    if (events.length === 0) {
+      return null;
+    }
+
+    const activeEvent = events.find(
+      (event) => currentTimeSec >= event.start_time_sec && currentTimeSec <= event.end_time_sec,
+    );
+    if (activeEvent) {
+      return activeEvent;
+    }
+
+    let nearest = events[0];
+    let nearestDistance = Number.POSITIVE_INFINITY;
+    for (const event of events) {
+      const distance =
+        currentTimeSec < event.start_time_sec
+          ? event.start_time_sec - currentTimeSec
+          : Math.max(0, currentTimeSec - event.end_time_sec);
+      if (distance < nearestDistance) {
+        nearest = event;
+        nearestDistance = distance;
+      }
+    }
+    return nearest;
+  }, [currentTimeSec, events]);
+
   const egoLaneRoiPoints = useMemo(() => {
     if (!objectDetections || !currentSeiFrame) {
       return null;
@@ -399,8 +474,25 @@ export default function ReviewPage() {
     try {
       setSimilarVideosLoading(true);
       setSimilarVideosError(null);
-      const matches = await fetchSimilarVideos(videoId, 8);
+      const mode = retrievalMode;
+      const anchorEvent = mode === "full_video" ? null : retrievalAnchorEvent;
+      if (mode !== "full_video" && !anchorEvent) {
+        throw new Error("No event window is available for event-level retrieval.");
+      }
+      const matches =
+        mode === "full_video"
+          ? await fetchSimilarVideos(videoId, 8)
+          : await fetchSimilarEventWindows(
+              {
+                video_id: videoId,
+                event_id: anchorEvent?.event_id,
+                point_type: EVENT_RETRIEVAL_POINT_TYPES[mode],
+              },
+              8,
+            );
       setSimilarVideos(matches);
+      setLastRetrievalMode(mode);
+      setLastRetrievalEvent(anchorEvent);
       setHasFetchedSimilarVideos(true);
     } catch (loadError) {
       setSimilarVideos([]);
@@ -493,16 +585,48 @@ export default function ReviewPage() {
             })}
           </div>
         </div>
-        <button
-          className="mt-3 rounded border border-slate-300 px-3 py-1 text-sm transition hover:border-slate-400 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60"
-          type="button"
-          onClick={() => {
-            void loadSimilarVideos();
-          }}
-          disabled={similarVideosLoading}
-        >
-          {similarVideosLoading ? "Retrieving Similar Videos..." : "Retrieve Similar Videos"}
-        </button>
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          <div
+            className="inline-flex overflow-hidden rounded border border-slate-300"
+            role="group"
+            aria-label="Retrieval mode"
+          >
+            {RETRIEVAL_MODES.map((mode) => {
+              const isSelected = retrievalMode === mode.id;
+              const isEventMode = mode.id !== "full_video";
+              return (
+                <button
+                  key={mode.id}
+                  type="button"
+                  className={`border-r border-slate-300 px-3 py-1 text-sm transition last:border-r-0 disabled:cursor-not-allowed disabled:opacity-50 ${
+                    isSelected ? "bg-slate-900 text-white" : "bg-white text-slate-700 hover:bg-slate-50"
+                  }`}
+                  onClick={() => setRetrievalMode(mode.id)}
+                  disabled={similarVideosLoading || (isEventMode && !retrievalAnchorEvent)}
+                  aria-pressed={isSelected}
+                >
+                  {mode.label}
+                </button>
+              );
+            })}
+          </div>
+          <button
+            className="rounded border border-slate-300 px-3 py-1 text-sm transition hover:border-slate-400 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60"
+            type="button"
+            onClick={() => {
+              void loadSimilarVideos();
+            }}
+            disabled={similarVideosLoading || (retrievalMode !== "full_video" && !retrievalAnchorEvent)}
+          >
+            {similarVideosLoading ? "Retrieving..." : "Retrieve Similar Videos"}
+          </button>
+        </div>
+        {retrievalMode !== "full_video" && retrievalAnchorEvent ? (
+          <p className="mt-2 text-xs text-slate-600">
+            Query event: {retrievalAnchorEvent.event_type} | {formatSeconds(retrievalAnchorEvent.start_time_sec)} -{" "}
+            {formatSeconds(retrievalAnchorEvent.end_time_sec)}
+          </p>
+        ) : null}
         <p className="mt-2 text-xs text-slate-600">
           YOLO26 overlay: model {objectDetections?.model_name ?? "N/A"} | dtype {objectDetections?.inference_dtype ?? "N/A"} |
           {" "}sample every {objectDetections?.sample_interval_frames ?? "N/A"} frames | sampled FPS{" "}
@@ -512,7 +636,13 @@ export default function ReviewPage() {
       </div>
 
       <div className="mt-4 rounded border border-slate-200 bg-white p-4">
-        <h2 className="text-sm font-semibold text-slate-900">Similar Videos</h2>
+        <h2 className="text-sm font-semibold text-slate-900">{RETRIEVAL_MODE_TITLES[lastRetrievalMode]}</h2>
+        {hasFetchedSimilarVideos && lastRetrievalMode !== "full_video" && lastRetrievalEvent ? (
+          <p className="mt-1 text-xs text-slate-600">
+            Query event: {lastRetrievalEvent.event_type} | {formatSeconds(lastRetrievalEvent.start_time_sec)} -{" "}
+            {formatSeconds(lastRetrievalEvent.end_time_sec)}
+          </p>
+        ) : null}
         {!hasFetchedSimilarVideos && !similarVideosLoading ? (
           <p className="mt-2 text-sm text-slate-600">
             Use the retrieve button above to find the closest processed videos in the embedding index.
@@ -544,7 +674,14 @@ export default function ReviewPage() {
                   </div>
                 )}
                 <p className="mt-3 truncate text-sm font-semibold text-slate-900">{match.source_filename}</p>
-                <p className="mt-1 text-xs text-slate-600">Similarity: {match.similarity.toFixed(2)}</p>
+                <p className="mt-1 text-xs text-slate-600">
+                  {matchScoreLabel(match)}: {formatMatchScore(match)}
+                </p>
+                {formatOptionalTimeRange(match.start_time_sec, match.end_time_sec) ? (
+                  <p className="mt-1 text-xs font-medium text-slate-700">
+                    Matched window: {formatOptionalTimeRange(match.start_time_sec, match.end_time_sec)}
+                  </p>
+                ) : null}
                 <div className="mt-2 flex flex-wrap gap-2">
                   {match.major_events.slice(0, 3).map((event) => (
                     <span
@@ -558,6 +695,10 @@ export default function ReviewPage() {
                 <ul className="mt-3 space-y-1 text-xs text-slate-600">
                   {match.major_events.slice(0, 2).map((event) => (
                     <li key={`${match.video_id}-${event.event_id}`} className="line-clamp-2">
+                      <span className="font-medium text-slate-700">
+                        {formatOptionalTimeRange(event.start_time_sec, event.end_time_sec)}
+                      </span>
+                      {" "}
                       {event.summary}
                     </li>
                   ))}

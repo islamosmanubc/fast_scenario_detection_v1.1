@@ -8,7 +8,8 @@ dependencies = [
   "scikit-learn>=1.5.2",
   "sqlalchemy>=2.0.38",
   "shared-db",
-  "shared-schemas"
+  "shared-schemas",
+  "zvec>=0.1.0"
 ]
 
 [build-system]

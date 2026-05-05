@@ -211,9 +211,19 @@ export type ReviewExportData = {
 };
 
 export type SimilarVideoMatch = {
+  point_id?: string | null;
+  point_type?: "video" | "event" | "time_series" | null;
   video_id: string;
   source_filename: string;
   session_id?: string | null;
+  event_id?: string | null;
+  event_type?: string | null;
+  event_confidence?: number | null;
+  event_severity?: EventSeverity | null;
+  event_summary?: string | null;
+  start_time_sec?: number | null;
+  end_time_sec?: number | null;
+  embedding_model?: string | null;
   similarity: number;
   all_tags: string[];
   major_events: MajorEventSummary[];
@@ -221,9 +231,20 @@ export type SimilarVideoMatch = {
 };
 
 export type EmbeddingVisualizationPoint = {
+  point_id?: string | null;
+  point_type: "video" | "event" | "time_series";
+  embedding_model?: string | null;
   video_id: string;
   source_filename: string;
   session_id?: string | null;
+  event_id?: string | null;
+  event_type?: string | null;
+  event_confidence?: number | null;
+  event_severity?: EventSeverity | null;
+  event_summary?: string | null;
+  start_time_sec?: number | null;
+  end_time_sec?: number | null;
+  time_bucket_index?: number | null;
   x: number;
   y: number;
   cluster_id?: number | null;
@@ -248,6 +269,12 @@ export type EmbeddingVisualizationResponse = {
   total_videos: number;
   points: EmbeddingVisualizationPoint[];
   labels: EmbeddingVisualizationLabel[];
+  video_points: EmbeddingVisualizationPoint[];
+  video_labels: EmbeddingVisualizationLabel[];
+  event_points: EmbeddingVisualizationPoint[];
+  event_labels: EmbeddingVisualizationLabel[];
+  time_series_points: EmbeddingVisualizationPoint[];
+  time_series_labels: EmbeddingVisualizationLabel[];
 };
 
 export type EmbeddingIndexBuildResponse = {
@@ -255,5 +282,25 @@ export type EmbeddingIndexBuildResponse = {
   embedding_version: string;
   indexed_videos: number;
   skipped_videos: number;
+  message: string;
+};
+
+export type EventModelEmbeddingBuildStatus = {
+  status: "not_started" | "queued" | "processing" | "completed" | "partial" | "failed";
+  task_id?: string | null;
+  total_videos: number;
+  cached_videos: number;
+  missing_videos: number;
+  total_event_windows: number;
+  chronos_event_windows: number;
+  cosmos_event_windows: number;
+  complete_event_windows: number;
+  unavailable_event_windows: number;
+  resolved_event_windows: number;
+  processed_videos: number;
+  current_video_id?: string | null;
+  started_at?: string | null;
+  updated_at?: string | null;
+  completed_at?: string | null;
   message: string;
 };

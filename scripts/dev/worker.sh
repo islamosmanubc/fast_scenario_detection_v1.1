@@ -14,8 +14,9 @@ HOST_NAME="${HOSTNAME:-$(hostname 2>/dev/null || printf 'localhost')}"
 HOST_NAME=$(printf '%s' "$HOST_NAME" | tr '[:upper:]' '[:lower:]')
 WORKER_NODE="fast-scenario-v1-$$@$HOST_NAME"
 
-FORCE_SOLO="${CELERY_WORKER_FORCE_SOLO:-false}"
+FORCE_SOLO="${CELERY_WORKER_FORCE_SOLO:-true}"
 FORCE_SOLO=$(printf '%s' "$FORCE_SOLO" | tr '[:upper:]' '[:lower:]')
+WORKER_CONCURRENCY="${CELERY_WORKER_CONCURRENCY:-}"
 
 set -- \
   run \
@@ -25,10 +26,13 @@ set -- \
   worker \
   --loglevel=info \
   --hostname "$WORKER_NODE" \
-  --queues "$WORKER_QUEUE"
+  --queues "$WORKER_QUEUE" \
+  --prefetch-multiplier 1
 
 if [ "$FORCE_SOLO" = "1" ] || [ "$FORCE_SOLO" = "true" ] || [ "$FORCE_SOLO" = "yes" ] || [ "$FORCE_SOLO" = "on" ]; then
   set -- "$@" --pool solo --concurrency 1
+elif [ -n "$WORKER_CONCURRENCY" ]; then
+  set -- "$@" --concurrency "$WORKER_CONCURRENCY"
 fi
 
 cd "$REPO_ROOT/apps/worker"

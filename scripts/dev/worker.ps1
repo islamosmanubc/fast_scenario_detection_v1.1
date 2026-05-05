@@ -27,17 +27,21 @@ $uvArgs = @(
   "--hostname",
   $workerNode,
   "--queues",
-  $workerQueue
+  $workerQueue,
+  "--prefetch-multiplier",
+  "1"
 )
 if ($forceSolo) {
   $uvArgs += @("--pool", "solo", "--concurrency", "1")
+} elseif (-not [string]::IsNullOrWhiteSpace($env:CELERY_WORKER_CONCURRENCY)) {
+  $uvArgs += @("--concurrency", $env:CELERY_WORKER_CONCURRENCY.Trim())
 }
 Push-Location (Join-Path $repoRoot "apps\worker")
 try {
   Write-Host "Starting Celery worker node '$workerNode' on queue '$workerQueue'"
   Write-Host "Object detector: $($env:OBJECT_DETECTOR)"
   if ($forceSolo) {
-    Write-Host "Worker pool: solo (Windows-safe mode)"
+    Write-Host "Worker pool: solo (single-process mode)"
   } else {
     Write-Host "Worker pool: default"
   }

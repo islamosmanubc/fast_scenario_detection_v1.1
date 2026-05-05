@@ -60,6 +60,8 @@ class AppSettings(BaseSettings):
     ENABLE_MAP_SPEED_LIMITS: bool = True
 
     VECTOR_DB_PROVIDER: str = "pgvector"
+    EVENT_EMBEDDING_CHRONOS_BATCH_SIZE: int = 64
+    EVENT_EMBEDDING_COSMOS_BATCH_SIZE: int = 4
     OBJECT_DETECTOR: str = "yolo26"
     OBJECT_DETECTOR_MODEL: str = "yolo26n.pt"
     OBJECT_DETECTOR_DEVICE: str = "cpu"
@@ -67,6 +69,7 @@ class AppSettings(BaseSettings):
     OBJECT_DETECTOR_SAMPLE_FPS: float = 2.0
     OBJECT_DETECTOR_INPUT_WIDTH: int = 640
     OBJECT_DETECTOR_INPUT_HEIGHT: int = 480
+    OBJECT_DETECTOR_BATCH_SIZE: int = 8
     OBJECT_DETECTOR_CONFIDENCE_THRESHOLD: float = 0.3
     TRACKER: str = "bytetrack"
 

@@ -97,6 +97,7 @@ def _queue_folder_entries(
     display_name: str,
     entries: list[dict[str, object]],
     session_metadata: dict[str, object] | None = None,
+    skipped_existing_count: int = 0,
 ) -> UploadFolderResponse:
     if not entries:
         raise HTTPException(status_code=400, detail="Folder upload must include at least one .mp4 file")
@@ -164,6 +165,8 @@ def _queue_folder_entries(
     else:
         status = "queued"
         message = f"Folder queued. Queued {len(dispatch_payloads) - dispatch_failures}/{len(dispatch_payloads)} videos."
+        if skipped_existing_count > 0:
+            message += f" Skipped {skipped_existing_count} already queued or processed local videos."
 
     return UploadFolderResponse(
         session_id=session_id,
@@ -225,6 +228,18 @@ def _mark_dispatch_failure(db: Session, *, video_id: str, job_id: str, exc: Exce
     db.add(job)
     db.add(video)
     db.commit()
+
+
+def _active_local_source_paths(db: Session) -> set[str]:
+    active_statuses = {"queued", "processing", "completed"}
+    paths: set[str] = set()
+    videos = db.scalars(select(Video).where(Video.status.in_(active_statuses))).all()
+    for video in videos:
+        metadata = video.metadata_json or {}
+        local_source_path = metadata.get("local_source_path")
+        if isinstance(local_source_path, str) and local_source_path:
+            paths.add(local_source_path)
+    return paths
 
 
 @router.post("/upload", response_model=UploadVideoResponse)
@@ -324,24 +339,41 @@ def queue_local_video_folder(
         raise HTTPException(status_code=400, detail=f"Local folder path is not a directory: {folder_path}")
 
     iterator = folder_path.rglob("*") if request.recursive else folder_path.glob("*")
-    mp4_files = sorted((path.resolve() for path in iterator if _is_mp4_path(path)), key=lambda path: str(path).lower())
+    mp4_files = sorted((path for path in iterator if _is_mp4_path(path)), key=lambda path: str(path).lower())
     if not mp4_files:
         raise HTTPException(status_code=400, detail=f"No .mp4 files were found under: {folder_path}")
 
     entries: list[dict[str, object]] = []
+    existing_local_source_paths = _active_local_source_paths(db)
+    seen_local_source_paths: set[str] = set()
+    skipped_existing_count = 0
     for file_path in mp4_files:
         relative_path = _normalize_relative_path(file_path.relative_to(folder_path).as_posix())
+        resolved_file_path = file_path.resolve()
+        resolved_file_path_str = str(resolved_file_path)
+        if resolved_file_path_str in seen_local_source_paths:
+            skipped_existing_count += 1
+            continue
+        seen_local_source_paths.add(resolved_file_path_str)
+        if resolved_file_path_str in existing_local_source_paths:
+            skipped_existing_count += 1
+            continue
         entries.append(
             {
                 "source_filename": file_path.name,
-                "storage_path": str(file_path),
+                "storage_path": resolved_file_path_str,
                 "relative_path": relative_path,
                 "metadata_overrides": {
-                    "local_source_path": str(file_path),
+                    "local_source_path": resolved_file_path_str,
                     "source_folder_path": str(folder_path),
                     "ingest_mode": "local_path",
                 },
             }
+        )
+    if not entries:
+        raise HTTPException(
+            status_code=409,
+            detail=f"No new videos queued; skipped {skipped_existing_count} already queued or processed local videos.",
         )
 
     return _queue_folder_entries(
@@ -353,7 +385,9 @@ def queue_local_video_folder(
             "ingest_mode": "local_path",
             "source_folder_path": str(folder_path),
             "recursive": request.recursive,
+            "skipped_existing_count": skipped_existing_count,
         },
+        skipped_existing_count=skipped_existing_count,
     )
 
 

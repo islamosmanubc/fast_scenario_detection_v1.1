@@ -96,6 +96,35 @@ def _artifact_paths(video_id: str) -> tuple[Path, Path, Path, Path, Path]:
     )
 
 
+def _event_model_build_status_path() -> Path:
+    settings = get_settings()
+    artifacts_dir = Path(settings.PROCESSING_ARTIFACTS_DIR)
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+    return artifacts_dir / ".event_model_embeddings_build_status.json"
+
+
+def _write_event_model_build_status(payload: dict[str, object]) -> None:
+    now = datetime.now(timezone.utc).isoformat()
+    existing: dict[str, object] = {}
+    status_path = _event_model_build_status_path()
+    if status_path.exists():
+        try:
+            loaded = json.loads(status_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = loaded
+        except Exception:  # noqa: BLE001
+            existing = {}
+
+    next_payload = {
+        **existing,
+        **payload,
+        "updated_at": now,
+    }
+    if "started_at" not in next_payload:
+        next_payload["started_at"] = now
+    status_path.write_text(json.dumps(next_payload, indent=2), encoding="utf-8")
+
+
 _EVENT_DIFFICULTY_RANKS: dict[str, int] = {
     "near_pedestrian_collision": 5,
     "near_collision": 5,
@@ -479,6 +508,102 @@ def health() -> dict[str, str | bool]:
         "worker": "fast-scenario-worker",
         "gemini_enabled": settings.ENABLE_GEMINI_ENRICHMENT,
     }
+
+
+@celery_app.task(bind=True, name="worker.build_event_model_embeddings")
+def build_event_model_embeddings(
+    self: object,
+    video_ids: list[str] | None = None,
+    limit: int = 0,
+    chronos_device_map: str = "cuda",
+    cosmos_device: str = "auto",
+    chronos_batch_size: int = 64,
+    cosmos_batch_size: int = 4,
+    skip_existing: bool = True,
+    retry_unavailable: bool = False,
+) -> dict[str, object]:
+    settings = get_settings()
+    root = _repo_root()
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+
+    task_id = str(getattr(getattr(self, "request", None), "id", "") or "")
+    artifacts_dir = Path(settings.PROCESSING_ARTIFACTS_DIR)
+    started_at = datetime.now(timezone.utc).isoformat()
+    _write_event_model_build_status(
+        {
+            "status": "processing",
+            "task_id": task_id,
+            "started_at": started_at,
+            "processed_videos": 0,
+            "current_video_id": None,
+            "message": "Building event vector database",
+        }
+    )
+
+    try:
+        from scripts.retrieval import build_event_model_embeddings as builder
+
+        def _on_progress(progress: dict[str, object]) -> None:
+            _write_event_model_build_status(
+                {
+                    "status": "processing",
+                    "task_id": task_id,
+                    **progress,
+                }
+            )
+
+        result = builder.build_caches(
+            artifacts_dir=artifacts_dir,
+            video_ids=video_ids,
+            limit=limit,
+            chronos_device_map=chronos_device_map,
+            cosmos_device=cosmos_device,
+            chronos_batch_size=chronos_batch_size,
+            cosmos_batch_size=cosmos_batch_size,
+            skip_existing=skip_existing,
+            retry_unavailable=retry_unavailable,
+            progress_callback=_on_progress,
+        )
+        try:
+            from shared_retrieval import build_zvec_event_vector_database
+
+            result["zvec_event_vector_database"] = build_zvec_event_vector_database(artifacts_dir=artifacts_dir)
+        except Exception as zvec_exc:  # noqa: BLE001
+            result["zvec_event_vector_database"] = {
+                "status": "failed",
+                "error": str(zvec_exc),
+            }
+        completed_at = datetime.now(timezone.utc).isoformat()
+        failed_videos = int(result.get("failed_videos") or 0)
+        final_status = "partial" if failed_videos > 0 else "completed"
+        final_message = (
+            f"Event vector database build completed with {failed_videos} failed videos"
+            if failed_videos > 0
+            else "Event vector database build completed"
+        )
+        _write_event_model_build_status(
+            {
+                "status": final_status,
+                "task_id": task_id,
+                "completed_at": completed_at,
+                "current_video_id": None,
+                "message": final_message,
+                **result,
+            }
+        )
+        return {"status": final_status, "task_id": task_id, **result}
+    except Exception as exc:  # noqa: BLE001
+        completed_at = datetime.now(timezone.utc).isoformat()
+        _write_event_model_build_status(
+            {
+                "status": "failed",
+                "task_id": task_id,
+                "completed_at": completed_at,
+                "message": f"{exc}\n{traceback.format_exc()}",
+            }
+        )
+        return {"status": "failed", "task_id": task_id, "error": str(exc)}
 
 
 @celery_app.task(name="worker.process_video")

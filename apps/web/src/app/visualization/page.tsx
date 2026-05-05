@@ -3,6 +3,7 @@
 
 import {
   startTransition,
+  useCallback,
   useDeferredValue,
   useEffect,
   useMemo,
@@ -12,10 +13,22 @@ import {
   type WheelEvent as ReactWheelEvent,
 } from "react";
 import { useRouter } from "next/navigation";
-import type { EmbeddingVisualizationLabel, EmbeddingVisualizationPoint, SimilarVideoMatch } from "@fast-scenario/schemas";
+import type {
+  EmbeddingVisualizationLabel,
+  EmbeddingVisualizationPoint,
+  EventModelEmbeddingBuildStatus,
+  SimilarVideoMatch,
+} from "@fast-scenario/schemas";
 
 import { PageShell } from "@/components/page-shell";
-import { fetchEmbeddingVisualization, fetchSimilarVideos, videoThumbnailUrl } from "@/lib/api-client";
+import {
+  fetchEmbeddingVisualization,
+  fetchEventModelEmbeddingBuildStatus,
+  fetchSimilarEventWindows,
+  fetchSimilarVideos,
+  startEventModelEmbeddingBuild,
+  videoThumbnailUrl,
+} from "@/lib/api-client";
 
 const MAP_WIDTH = 1440;
 const MAP_HEIGHT = 920;
@@ -28,6 +41,15 @@ const POINT_RADIUS = 8;
 const LABEL_HEIGHT = 32;
 const HOVER_CARD_WIDTH = 300;
 const HOVER_CARD_HEIGHT = 212;
+
+type VisualizationMode = "event" | "time_series" | "video";
+type NeighborSearchMode = "single" | "joint";
+
+const VISUALIZATION_MODES: Array<{ id: VisualizationMode; label: string; emptyLabel: string }> = [
+  { id: "time_series", label: "Chronos Time-Series Windows", emptyLabel: "Chronos event windows" },
+  { id: "event", label: "Cosmos Video Windows", emptyLabel: "Cosmos event windows" },
+  { id: "video", label: "Full-Video Summary", emptyLabel: "full-video summaries" },
+];
 
 const EVENT_PALETTE: Record<string, { dot: string; ring: string; fill: string; labelBg: string; labelBorder: string }> = {
   baseline_driving: {
@@ -217,7 +239,95 @@ function eventPalette(eventType: string) {
 }
 
 function primaryEventType(point: EmbeddingVisualizationPoint): string {
-  return point.dominant_event_types[0] ?? point.major_events[0]?.event_type ?? point.all_tags[0] ?? "baseline_driving";
+  return point.event_type ?? point.dominant_event_types[0] ?? point.major_events[0]?.event_type ?? point.all_tags[0] ?? "baseline_driving";
+}
+
+function pointKey(point: EmbeddingVisualizationPoint): string {
+  return point.point_id ?? `${point.point_type ?? "video"}:${point.video_id}`;
+}
+
+function pointTypeLabel(point: EmbeddingVisualizationPoint): string {
+  if (point.point_type === "event") {
+    return "Cosmos video window";
+  }
+  if (point.point_type === "time_series") {
+    return "Chronos time-series window";
+  }
+  return "full-video summary";
+}
+
+function modeEmbeddingDescription(mode: VisualizationMode, fullVideoEmbeddingVersion: string): string {
+  if (mode === "time_series") {
+    return "Chronos: amazon/chronos-2 · 8s SEI windows · mean pooling over variates and tokens";
+  }
+  if (mode === "event") {
+    return "Cosmos: nvidia/Cosmos-Embed1-448p · 8s video windows · 8 sampled frames";
+  }
+  return `Full-video summary: ${fullVideoEmbeddingVersion}`;
+}
+
+function pointTimeRange(point: EmbeddingVisualizationPoint): string | null {
+  if (point.start_time_sec === undefined || point.start_time_sec === null) {
+    return null;
+  }
+  if (point.end_time_sec === undefined || point.end_time_sec === null) {
+    return `${point.start_time_sec.toFixed(1)}s`;
+  }
+  return `${point.start_time_sec.toFixed(1)}s - ${point.end_time_sec.toFixed(1)}s`;
+}
+
+function pointAnchorLabel(point: EmbeddingVisualizationPoint): string | null {
+  if (!point.event_id || !point.event_type) {
+    return null;
+  }
+  const confidence = point.event_confidence === undefined || point.event_confidence === null ? "" : ` · ${(point.event_confidence * 100).toFixed(0)}%`;
+  const severity = point.event_severity ? ` · ${point.event_severity}` : "";
+  return `${point.event_type}${severity}${confidence}`;
+}
+
+function neighborTimeRange(neighbor: SimilarVideoMatch): string | null {
+  if (neighbor.start_time_sec === undefined || neighbor.start_time_sec === null) {
+    return null;
+  }
+  if (neighbor.end_time_sec === undefined || neighbor.end_time_sec === null) {
+    return `${neighbor.start_time_sec.toFixed(1)}s`;
+  }
+  return `${neighbor.start_time_sec.toFixed(1)}s - ${neighbor.end_time_sec.toFixed(1)}s`;
+}
+
+function isRrfMatch(match: SimilarVideoMatch): boolean {
+  return Boolean(match.embedding_model?.includes("RRF"));
+}
+
+function matchScoreLabel(match: SimilarVideoMatch): string {
+  return isRrfMatch(match) ? "RRF score" : "Similarity";
+}
+
+function formatMatchScore(match: SimilarVideoMatch): string {
+  return isRrfMatch(match) ? match.similarity.toFixed(4) : match.similarity.toFixed(2);
+}
+
+function coveragePercent(count: number, total: number): number {
+  if (total <= 0) {
+    return 0;
+  }
+  return Math.round((count / total) * 100);
+}
+
+function buildButtonLabel(status: EventModelEmbeddingBuildStatus | null, busy: boolean, retryUnavailable: boolean): string {
+  if (busy) {
+    return "Queueing";
+  }
+  if (status?.status === "queued") {
+    return "Queued";
+  }
+  if (status?.status === "processing") {
+    return "Building";
+  }
+  if (retryUnavailable) {
+    return "Retry Unavailable";
+  }
+  return "Build";
 }
 
 function clampNumber(value: number, min: number, max: number): number {
@@ -253,7 +363,7 @@ function pointMatchesFilter(point: EmbeddingVisualizationPoint, filter: string |
     return true;
   }
 
-  if (point.dominant_event_types.includes(filter) || point.all_tags.includes(filter)) {
+  if (point.event_type === filter || point.dominant_event_types.includes(filter) || point.all_tags.includes(filter)) {
     return true;
   }
   return point.major_events.some((event) => event.event_type === filter);
@@ -405,13 +515,25 @@ export default function VisualizationPage() {
   const dragMovedRef = useRef(false);
   const suppressPointClickRef = useRef(false);
 
-  const [points, setPoints] = useState<EmbeddingVisualizationPoint[]>([]);
-  const [labels, setLabels] = useState<EmbeddingVisualizationLabel[]>([]);
+  const [visualizationMode, setVisualizationMode] = useState<VisualizationMode>("time_series");
+  const [pointsByMode, setPointsByMode] = useState<Record<VisualizationMode, EmbeddingVisualizationPoint[]>>({
+    event: [],
+    time_series: [],
+    video: [],
+  });
+  const [labelsByMode, setLabelsByMode] = useState<Record<VisualizationMode, EmbeddingVisualizationLabel[]>>({
+    event: [],
+    time_series: [],
+    video: [],
+  });
   const [embeddingVersion, setEmbeddingVersion] = useState("");
-  const [selectedVideoId, setSelectedVideoId] = useState<string | null>(null);
-  const [hoveredVideoId, setHoveredVideoId] = useState<string | null>(null);
+  const [selectedPointId, setSelectedPointId] = useState<string | null>(null);
+  const [hoveredPointId, setHoveredPointId] = useState<string | null>(null);
   const [selectedFilter, setSelectedFilter] = useState<string | null>(null);
   const [neighbors, setNeighbors] = useState<SimilarVideoMatch[]>([]);
+  const [neighborSearchMode, setNeighborSearchMode] = useState<NeighborSearchMode>("single");
+  const [buildStatus, setBuildStatus] = useState<EventModelEmbeddingBuildStatus | null>(null);
+  const [buildBusy, setBuildBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [viewportSize, setViewportSize] = useState<ViewportSize>({ width: MAP_WIDTH, height: MAP_HEIGHT });
@@ -420,25 +542,89 @@ export default function VisualizationPage() {
   );
   const [isDragging, setIsDragging] = useState(false);
 
+  const points = pointsByMode[visualizationMode];
+  const labels = labelsByMode[visualizationMode];
+  const activeMode = VISUALIZATION_MODES.find((mode) => mode.id === visualizationMode) ?? VISUALIZATION_MODES[0];
+  const vectorCoverage = buildStatus ? coveragePercent(buildStatus.resolved_event_windows, buildStatus.total_event_windows) : 0;
+  const isBuildingVectors = buildStatus?.status === "queued" || buildStatus?.status === "processing";
+  const retryUnavailableOnly = Boolean(
+    buildStatus &&
+      buildStatus.total_event_windows > 0 &&
+      buildStatus.resolved_event_windows >= buildStatus.total_event_windows &&
+      buildStatus.unavailable_event_windows > 0,
+  );
+  const canBuildVectors = Boolean(
+    buildStatus &&
+      !isBuildingVectors &&
+      (buildStatus.total_event_windows > buildStatus.resolved_event_windows || retryUnavailableOnly),
+  );
+
   useEffect(() => {
     cameraRef.current = camera;
   }, [camera]);
 
+  const applyVisualizationResponse = useCallback((response: Awaited<ReturnType<typeof fetchEmbeddingVisualization>>) => {
+    const eventPoints = response.event_points ?? [];
+    const videoPoints = response.video_points?.length ? response.video_points : response.points ?? [];
+    const timeSeriesPoints = response.time_series_points ?? [];
+    const nextPointsByMode = {
+      event: eventPoints,
+      time_series: timeSeriesPoints,
+      video: videoPoints,
+    };
+    const nextLabelsByMode = {
+      event: response.event_labels ?? [],
+      time_series: response.time_series_labels ?? [],
+      video: response.video_labels?.length ? response.video_labels : response.labels ?? [],
+    };
+    const nextMode = timeSeriesPoints.length > 0 ? "time_series" : eventPoints.length > 0 ? "event" : "video";
+    setPointsByMode(nextPointsByMode);
+    setLabelsByMode(nextLabelsByMode);
+    setVisualizationMode((current) => (nextPointsByMode[current].length > 0 ? current : nextMode));
+    setEmbeddingVersion(response.embedding_version);
+    const firstPoint = nextPointsByMode[nextMode][0] ?? videoPoints[0] ?? null;
+    setSelectedPointId((current) => current ?? (firstPoint ? pointKey(firstPoint) : null));
+  }, []);
+
+  const loadVisualizationData = useCallback(
+    async (showLoading = false) => {
+      try {
+        if (showLoading) {
+          setLoading(true);
+        }
+        setError(null);
+        const [response, status] = await Promise.all([
+          fetchEmbeddingVisualization(),
+          fetchEventModelEmbeddingBuildStatus(),
+        ]);
+        applyVisualizationResponse(response);
+        setBuildStatus(status);
+      } catch (loadError) {
+        setError((loadError as Error).message);
+      } finally {
+        if (showLoading) {
+          setLoading(false);
+        }
+      }
+    },
+    [applyVisualizationResponse],
+  );
+
   useEffect(() => {
     let cancelled = false;
-
     const load = async () => {
       try {
         setLoading(true);
         setError(null);
-        const response = await fetchEmbeddingVisualization();
+        const [response, status] = await Promise.all([
+          fetchEmbeddingVisualization(),
+          fetchEventModelEmbeddingBuildStatus(),
+        ]);
         if (cancelled) {
           return;
         }
-        setPoints(response.points);
-        setLabels(response.labels);
-        setEmbeddingVersion(response.embedding_version);
-        setSelectedVideoId((current) => current ?? response.points[0]?.video_id ?? null);
+        applyVisualizationResponse(response);
+        setBuildStatus(status);
       } catch (loadError) {
         if (!cancelled) {
           setError((loadError as Error).message);
@@ -454,7 +640,32 @@ export default function VisualizationPage() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [applyVisualizationResponse]);
+
+  useEffect(() => {
+    if (!isBuildingVectors) {
+      return;
+    }
+
+    const timer = window.setInterval(() => {
+      void loadVisualizationData(false);
+    }, 3500);
+    return () => window.clearInterval(timer);
+  }, [isBuildingVectors, loadVisualizationData]);
+
+  const handleBuildVectors = async () => {
+    try {
+      setBuildBusy(true);
+      setError(null);
+      const status = await startEventModelEmbeddingBuild({ retryUnavailable: retryUnavailableOnly });
+      setBuildStatus(status);
+      await loadVisualizationData(false);
+    } catch (buildError) {
+      setError((buildError as Error).message);
+    } finally {
+      setBuildBusy(false);
+    }
+  };
 
   const filteredPoints = useMemo(
     () => points.filter((point) => pointMatchesFilter(point, selectedFilter)),
@@ -464,26 +675,26 @@ export default function VisualizationPage() {
 
   useEffect(() => {
     if (deferredPoints.length === 0) {
-      setSelectedVideoId(null);
-      setHoveredVideoId(null);
+      setSelectedPointId(null);
+      setHoveredPointId(null);
       return;
     }
 
-    if (!selectedVideoId || !deferredPoints.some((point) => point.video_id === selectedVideoId)) {
-      setSelectedVideoId(deferredPoints[0].video_id);
+    if (!selectedPointId || !deferredPoints.some((point) => pointKey(point) === selectedPointId)) {
+      setSelectedPointId(pointKey(deferredPoints[0]));
     }
-    if (hoveredVideoId && !deferredPoints.some((point) => point.video_id === hoveredVideoId)) {
-      setHoveredVideoId(null);
+    if (hoveredPointId && !deferredPoints.some((point) => pointKey(point) === hoveredPointId)) {
+      setHoveredPointId(null);
     }
-  }, [deferredPoints, hoveredVideoId, selectedVideoId]);
+  }, [deferredPoints, hoveredPointId, selectedPointId]);
 
   const selectedPoint = useMemo(
-    () => deferredPoints.find((point) => point.video_id === selectedVideoId) ?? null,
-    [deferredPoints, selectedVideoId],
+    () => deferredPoints.find((point) => pointKey(point) === selectedPointId) ?? null,
+    [deferredPoints, selectedPointId],
   );
   const hoveredPoint = useMemo(
-    () => deferredPoints.find((point) => point.video_id === hoveredVideoId) ?? null,
-    [deferredPoints, hoveredVideoId],
+    () => deferredPoints.find((point) => pointKey(point) === hoveredPointId) ?? null,
+    [deferredPoints, hoveredPointId],
   );
 
   useEffect(() => {
@@ -495,7 +706,19 @@ export default function VisualizationPage() {
     let cancelled = false;
     const loadNeighbors = async () => {
       try {
-        const response = await fetchSimilarVideos(selectedPoint.video_id, 8);
+        const isEventLevelPoint =
+          (selectedPoint.point_type === "event" || selectedPoint.point_type === "time_series") && selectedPoint.event_id;
+        const singlePointType = selectedPoint.point_type === "event" ? "event" : "time_series";
+        const response = isEventLevelPoint
+          ? await fetchSimilarEventWindows(
+              {
+                video_id: selectedPoint.video_id,
+                event_id: selectedPoint.event_id,
+                point_type: neighborSearchMode === "joint" ? "multi_vector" : singlePointType,
+              },
+              8,
+            )
+          : await fetchSimilarVideos(selectedPoint.video_id, 8);
         if (!cancelled) {
           setNeighbors(response);
         }
@@ -510,7 +733,7 @@ export default function VisualizationPage() {
     return () => {
       cancelled = true;
     };
-  }, [selectedPoint]);
+  }, [neighborSearchMode, selectedPoint]);
 
   const xScale = useMemo(() => normalizePositions(deferredPoints.map((point) => point.x), MAP_WIDTH), [deferredPoints]);
   const yScale = useMemo(() => normalizePositions(deferredPoints.map((point) => point.y), MAP_HEIGHT), [deferredPoints]);
@@ -677,23 +900,53 @@ export default function VisualizationPage() {
   return (
     <PageShell title="Visualization" maxWidthClassName="max-w-[min(100vw-2rem,1920px)]">
       <p className="max-w-4xl text-sm text-slate-700">
-        Corpus-weighted event-mixture embeddings projected with latent-space SVD plus t-SNE. Videos render as points,
-        colored by dominant event, while translucent event regions show the dominant scenario groups in the space.
+        Chronos time-series event windows, Cosmos Embed1 video event windows, and the original full-video scenario
+        summaries projected with latent-space SVD plus t-SNE.
       </p>
 
       {error ? (
         <div className="mt-6 rounded border border-rose-200 bg-rose-50 p-4 text-sm text-rose-700">{error}</div>
       ) : null}
 
+      {buildStatus ? (
+        <section className="mt-6 border border-slate-200 bg-white p-4 shadow-sm">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div>
+              <p className="text-sm font-semibold text-slate-900">Event Vector Database</p>
+              <p className="mt-1 text-xs text-slate-500">
+                {buildStatus.complete_event_windows}/{buildStatus.total_event_windows} event windows vectorized ·{" "}
+                {buildStatus.unavailable_event_windows} unavailable · Chronos {buildStatus.chronos_event_windows} · Cosmos{" "}
+                {buildStatus.cosmos_event_windows}
+              </p>
+              <p className="mt-1 text-xs text-slate-500">{buildStatus.message}</p>
+            </div>
+            <div className="flex items-center gap-3">
+              <div className="h-2 w-36 overflow-hidden rounded-full bg-slate-100">
+                <div className="h-full bg-slate-900" style={{ width: `${vectorCoverage}%` }} />
+              </div>
+              <span className="w-10 text-right text-xs font-medium text-slate-700">{vectorCoverage}%</span>
+              <button
+                className="rounded border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
+                type="button"
+                disabled={!canBuildVectors || buildBusy}
+                onClick={handleBuildVectors}
+              >
+                {buildButtonLabel(buildStatus, buildBusy, retryUnavailableOnly)}
+              </button>
+            </div>
+          </div>
+        </section>
+      ) : null}
+
       {loading ? (
         <div className="mt-6 rounded border border-slate-200 bg-white p-6 text-sm text-slate-600">
-          Building embedding map from processed videos...
+          Building embedding maps from processed videos...
         </div>
       ) : null}
 
       {!loading && deferredPoints.length === 0 && !error ? (
         <div className="mt-6 rounded border border-slate-200 bg-white p-6 text-sm text-slate-600">
-          No indexed videos are available yet.
+          No indexed {activeMode.emptyLabel} are available yet.
         </div>
       ) : null}
 
@@ -702,14 +955,41 @@ export default function VisualizationPage() {
           <section className="rounded-3xl border border-slate-200 bg-white p-4 shadow-sm">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
-                <p className="text-sm font-medium text-slate-900">{deferredPoints.length} indexed videos</p>
-                <p className="text-xs text-slate-500">Embedding version: {embeddingVersion}</p>
+                <p className="text-sm font-medium text-slate-900">
+                  {deferredPoints.length} indexed {activeMode.emptyLabel}
+                </p>
+                <p className="text-xs text-slate-500">{modeEmbeddingDescription(visualizationMode, embeddingVersion)}</p>
                 <p className="text-xs text-slate-500">Detected clusters: {labels.length}</p>
                 <p className="mt-1 text-xs text-slate-500">
                   Drag to move. Scroll or use the controls to zoom. Hover a point to preview it.
                 </p>
               </div>
               <div className="flex flex-wrap items-center justify-end gap-2">
+                <div className="flex rounded-full border border-slate-200 bg-slate-50 p-1">
+                  {VISUALIZATION_MODES.map((mode) => {
+                    const isActive = visualizationMode === mode.id;
+                    const isDisabled = pointsByMode[mode.id].length === 0;
+                    return (
+                      <button
+                        key={mode.id}
+                        className={`rounded-full px-3 py-1 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-40 ${isActive ? "bg-slate-900 text-white" : "text-slate-700 hover:bg-white"}`}
+                        type="button"
+                        disabled={isDisabled}
+                        onClick={() => {
+                          startTransition(() => {
+                            setVisualizationMode(mode.id);
+                            setSelectedFilter(null);
+                            const firstPoint = pointsByMode[mode.id][0] ?? null;
+                            setSelectedPointId(firstPoint ? pointKey(firstPoint) : null);
+                            setHoveredPointId(null);
+                          });
+                        }}
+                      >
+                        {mode.label}
+                      </button>
+                    );
+                  })}
+                </div>
                 <div className="flex flex-wrap gap-2">
                   <button
                     className={`rounded-full px-3 py-1 text-xs ${selectedFilter === null ? "bg-slate-900 text-white" : "border border-slate-300 text-slate-700"}`}
@@ -718,7 +998,7 @@ export default function VisualizationPage() {
                       startTransition(() => setSelectedFilter(null));
                     }}
                   >
-                    All Videos
+                    All {activeMode.emptyLabel}
                   </button>
                   {filterOptions.slice(0, 12).map((eventType) => (
                     <button
@@ -829,12 +1109,13 @@ export default function VisualizationPage() {
                 {deferredPoints.map((point) => {
                   const eventType = primaryEventType(point);
                   const palette = eventPalette(eventType);
-                  const isSelected = point.video_id === selectedPoint?.video_id;
-                  const isHovered = point.video_id === hoveredPoint?.video_id;
+                  const currentPointKey = pointKey(point);
+                  const isSelected = currentPointKey === (selectedPoint ? pointKey(selectedPoint) : null);
+                  const isHovered = currentPointKey === (hoveredPoint ? pointKey(hoveredPoint) : null);
                   return (
                     <button
-                      key={point.video_id}
-                      aria-label={`Inspect ${point.source_filename}`}
+                      key={currentPointKey}
+                      aria-label={`Inspect ${point.source_filename} ${pointTypeLabel(point)}`}
                       className="absolute rounded-full border-2 transition-transform focus:outline-none focus:ring-2 focus:ring-slate-900/20"
                       style={{
                         left: `${xScale(point.x)}px`,
@@ -847,16 +1128,16 @@ export default function VisualizationPage() {
                         boxShadow: isSelected || isHovered ? `0 0 0 8px ${palette.ring}` : "0 2px 8px rgba(15,23,42,0.14)",
                       }}
                       type="button"
-                      onMouseEnter={() => setHoveredVideoId(point.video_id)}
-                      onMouseLeave={() => setHoveredVideoId((current) => (current === point.video_id ? null : current))}
-                      onFocus={() => setHoveredVideoId(point.video_id)}
-                      onBlur={() => setHoveredVideoId((current) => (current === point.video_id ? null : current))}
+                      onMouseEnter={() => setHoveredPointId(currentPointKey)}
+                      onMouseLeave={() => setHoveredPointId((current) => (current === currentPointKey ? null : current))}
+                      onFocus={() => setHoveredPointId(currentPointKey)}
+                      onBlur={() => setHoveredPointId((current) => (current === currentPointKey ? null : current))}
                       onClick={() => {
                         if (suppressPointClickRef.current) {
                           suppressPointClickRef.current = false;
                           return;
                         }
-                        setSelectedVideoId(point.video_id);
+                        setSelectedPointId(currentPointKey);
                       }}
                     >
                       <span className="sr-only">{eventType}</span>
@@ -887,8 +1168,19 @@ export default function VisualizationPage() {
                   <div className="mt-3">
                     <p className="truncate text-sm font-semibold text-slate-900">{hoverPreview.point.source_filename}</p>
                     <p className="mt-1 text-[11px] uppercase tracking-[0.16em] text-slate-500">
-                      {hoverPreview.point.cluster_label ?? "Unclustered video"}
+                      {hoverPreview.point.cluster_label ?? `Unclustered ${pointTypeLabel(hoverPreview.point)}`}
                     </p>
+                    {pointTimeRange(hoverPreview.point) ? (
+                      <p className="mt-1 text-[11px] text-slate-500">{pointTimeRange(hoverPreview.point)}</p>
+                    ) : null}
+                    {pointAnchorLabel(hoverPreview.point) ? (
+                      <p className="mt-1 text-[11px] font-medium text-slate-700">
+                        Anchor: {pointAnchorLabel(hoverPreview.point)}
+                      </p>
+                    ) : null}
+                    {hoverPreview.point.embedding_model ? (
+                      <p className="mt-1 text-[11px] text-slate-500">{hoverPreview.point.embedding_model}</p>
+                    ) : null}
                     <div className="mt-2 flex flex-wrap gap-2">
                       {hoverPreview.point.major_events.slice(0, 3).map((event) => (
                         <span
@@ -960,8 +1252,22 @@ export default function VisualizationPage() {
                       <div>
                         <p className="text-sm font-semibold text-slate-900">{selectedPoint.source_filename}</p>
                         <p className="mt-1 text-xs uppercase tracking-[0.18em] text-slate-500">
-                          {selectedPoint.cluster_label ?? "Unclustered video"}
+                          {selectedPoint.cluster_label ?? `Unclustered ${pointTypeLabel(selectedPoint)}`}
                         </p>
+                        {pointTimeRange(selectedPoint) ? (
+                          <p className="mt-1 text-xs text-slate-500">{pointTimeRange(selectedPoint)}</p>
+                        ) : null}
+                        {pointAnchorLabel(selectedPoint) ? (
+                          <p className="mt-2 text-xs font-medium text-slate-700">
+                            Anchor event: {pointAnchorLabel(selectedPoint)}
+                          </p>
+                        ) : null}
+                        {selectedPoint.event_id ? (
+                          <p className="mt-1 break-all text-[11px] text-slate-500">Event ID: {selectedPoint.event_id}</p>
+                        ) : null}
+                        {selectedPoint.embedding_model ? (
+                          <p className="mt-1 text-xs text-slate-500">{selectedPoint.embedding_model}</p>
+                        ) : null}
                       </div>
                       <div
                         className="h-4 w-4 rounded-full border-2 border-white shadow"
@@ -975,6 +1281,15 @@ export default function VisualizationPage() {
                         </span>
                       ))}
                     </div>
+                    {selectedPoint.event_summary ? (
+                      <div className="mt-4 rounded-xl border border-slate-100 bg-slate-50 p-3 text-xs text-slate-700">
+                        <p className="font-medium text-slate-900">Anchor event summary</p>
+                        <p className="mt-1">{selectedPoint.event_summary}</p>
+                      </div>
+                    ) : null}
+                    {selectedPoint.major_events.length > 0 ? (
+                      <p className="mt-4 text-xs font-semibold text-slate-900">Events in this window</p>
+                    ) : null}
                     <ul className="mt-4 space-y-2 text-xs text-slate-600">
                       {selectedPoint.major_events.slice(0, 5).map((event) => (
                         <li key={event.event_id} className="rounded-xl border border-slate-100 bg-slate-50 p-3">
@@ -992,14 +1307,66 @@ export default function VisualizationPage() {
 
               <div className="rounded-3xl border border-slate-200 bg-white p-4 shadow-sm">
                 <div className="rounded-2xl border border-slate-200 p-4">
-                  <p className="text-sm font-semibold text-slate-900">Nearest neighbors</p>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-sm font-semibold text-slate-900">
+                      {selectedPoint.point_type === "event" || selectedPoint.point_type === "time_series"
+                        ? neighborSearchMode === "joint"
+                          ? "Nearest event windows by joint search"
+                          : "Nearest event windows"
+                        : "Nearest full videos"}
+                    </p>
+                    {selectedPoint.point_type === "event" || selectedPoint.point_type === "time_series" ? (
+                      <div
+                        className="flex rounded-full border border-slate-200 bg-slate-50 p-1"
+                        role="group"
+                        aria-label="Neighbor search mode"
+                      >
+                        {[
+                          { id: "single" as const, label: "Single" },
+                          { id: "joint" as const, label: "Joint" },
+                        ].map((mode) => (
+                          <button
+                            key={mode.id}
+                            className={`rounded-full px-2.5 py-1 text-[11px] font-medium ${
+                              neighborSearchMode === mode.id
+                                ? "bg-slate-900 text-white"
+                                : "text-slate-700 hover:bg-white"
+                            }`}
+                            type="button"
+                            onClick={() => setNeighborSearchMode(mode.id)}
+                            aria-pressed={neighborSearchMode === mode.id}
+                          >
+                            {mode.label}
+                          </button>
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
                   <ul className="mt-3 space-y-2">
                     {neighbors.map((neighbor) => (
-                      <li key={neighbor.video_id}>
+                      <li key={neighbor.point_id ?? neighbor.video_id}>
                         <button
                           className="flex w-full items-center gap-3 rounded-xl border border-slate-100 p-2 text-left hover:bg-slate-50"
                           type="button"
-                          onClick={() => setSelectedVideoId(neighbor.video_id)}
+                          onClick={() => {
+                            const matchingPoint =
+                              (neighbor.point_id ? points.find((point) => pointKey(point) === neighbor.point_id) : null) ??
+                              (neighbor.event_id
+                                ? points.find(
+                                    (point) => point.video_id === neighbor.video_id && point.event_id === neighbor.event_id,
+                                  )
+                                : null) ??
+                              points.find((point) => point.video_id === neighbor.video_id) ??
+                              (neighbor.event_id
+                                ? [...pointsByMode.time_series, ...pointsByMode.event].find(
+                                    (point) => point.video_id === neighbor.video_id && point.event_id === neighbor.event_id,
+                                  )
+                                : null) ??
+                              pointsByMode.video.find((point) => point.video_id === neighbor.video_id);
+                            if (matchingPoint) {
+                              setSelectedPointId(pointKey(matchingPoint));
+                            }
+                          }}
                         >
                           {neighbor.has_thumbnail_asset ? (
                             <img
@@ -1014,8 +1381,16 @@ export default function VisualizationPage() {
                           )}
                           <div className="min-w-0">
                             <p className="truncate text-xs font-medium text-slate-900">{neighbor.source_filename}</p>
-                            <p className="text-[11px] text-slate-500">Similarity {neighbor.similarity.toFixed(2)}</p>
-                          </div>
+                            {neighbor.event_type ? (
+                              <p className="truncate text-[11px] text-slate-600">
+                                {neighbor.event_type}
+                                {neighborTimeRange(neighbor) ? ` · ${neighborTimeRange(neighbor)}` : ""}
+                              </p>
+                            ) : null}
+	                            <p className="text-[11px] text-slate-500">
+	                              {matchScoreLabel(neighbor)} {formatMatchScore(neighbor)}
+	                            </p>
+	                          </div>
                         </button>
                       </li>
                     ))}
